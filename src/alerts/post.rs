@@ -4,12 +4,14 @@ use std::collections::HashMap;
 
 use mxbot_common::{
     matrix_sdk::ruma::{
+        api::error::ErrorKind,
         events::{
             relation::{InReplyTo, Reply},
             room::message::{Relation, ReplacementMetadata, RoomMessageEventContent},
         },
-        OwnedEventId, OwnedTransactionId,
+        EventId, OwnedEventId, OwnedTransactionId,
     },
+    matrix_sdk::Room,
     Bot,
 };
 use tracing::{error, warn};
@@ -147,50 +149,63 @@ impl AlertRooms for Bot {
     }
 
     async fn edit(&self, event_ids_json: &str, new_plain: &str, new_html: &str) -> DwdEditResult {
-        let map: HashMap<String, String> = match serde_json::from_str(event_ids_json) {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("Could not parse alert event_ids_json for edit: {e}");
-                return DwdEditResult::Failed;
-            }
-        };
-
-        let mut all_ok = true;
-        let mut missing_original = false;
-        for room in self.broadcast_rooms() {
-            let room_id = room.room_id().to_string();
-            let Some(event_id_str) = map.get(&room_id) else {
-                continue;
-            };
-            let event_id = match event_id_str.parse::<OwnedEventId>() {
-                Ok(id) => id,
-                Err(e) => {
-                    warn!("Invalid event ID {event_id_str} for alert edit: {e}");
-                    all_ok = false;
-                    continue;
-                }
-            };
-            let edited = RoomMessageEventContent::text_html(new_plain, new_html)
-                .make_replacement(ReplacementMetadata::new(event_id, None));
-            if let Err(e) = room.send(edited).await {
-                error!("Failed to edit alert message in {room_id}: {e}");
-                all_ok = false;
-                if looks_like_missing_matrix_event(&e.to_string()) {
-                    missing_original = true;
-                }
-            }
-        }
-        if all_ok {
-            DwdEditResult::Ok
-        } else if missing_original {
-            DwdEditResult::MissingOriginal
-        } else {
-            DwdEditResult::Failed
-        }
+        edit_in_rooms(&self.broadcast_rooms(), event_ids_json, new_plain, new_html).await
     }
 
     async fn post_untracked(&self, plain: &str, html: &str) -> bool {
         crate::post_to_rooms(self, plain, html).await
+    }
+}
+
+/// Edit the alert messages `event_ids_json` (room_id → event_id) names, in those of `rooms`.
+pub(crate) async fn edit_in_rooms(
+    rooms: &[Room],
+    event_ids_json: &str,
+    new_plain: &str,
+    new_html: &str,
+) -> DwdEditResult {
+    let map: HashMap<String, String> = match serde_json::from_str(event_ids_json) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("Could not parse alert event_ids_json for edit: {e}");
+            return DwdEditResult::Failed;
+        }
+    };
+
+    let mut all_ok = true;
+    let mut missing_original = false;
+    for room in rooms {
+        let room_id = room.room_id().to_string();
+        let Some(event_id_str) = map.get(&room_id) else {
+            continue;
+        };
+        let event_id = match event_id_str.parse::<OwnedEventId>() {
+            Ok(id) => id,
+            Err(e) => {
+                warn!("Invalid event ID {event_id_str} for alert edit: {e}");
+                all_ok = false;
+                continue;
+            }
+        };
+        let txn_id = edit_transaction_id(&room_id, &event_id, new_plain);
+        let edited = RoomMessageEventContent::text_html(new_plain, new_html)
+            .make_replacement(ReplacementMetadata::new(event_id, None));
+        // retried like a post; the same edit sent again (the next poll, after a lost answer)
+        // is the same event
+        if let Err(e) = mxbot_common::send::send_with_retry_txn(room, edited, &txn_id).await {
+            error!("Failed to edit alert message in {room_id}: {e}");
+            all_ok = false;
+            if is_missing_original(&e) {
+                missing_original = true;
+            }
+        }
+    }
+    if all_ok {
+        DwdEditResult::Ok
+    } else if missing_original {
+        DwdEditResult::MissingOriginal
+    } else {
+        DwdEditResult::Failed
     }
 }
 
@@ -232,19 +247,17 @@ pub(super) async fn edit_alert_message_in_rooms(
     client.edit(event_ids_json, new_plain, new_html).await
 }
 
-pub(super) fn looks_like_missing_matrix_event(error: &str) -> bool {
-    let e = error.to_lowercase();
-    [
-        "not found",
-        "unknown event",
-        "event not found",
-        "m_not_found",
-        "redacted",
-        "deleted",
-        "cannot replace",
-    ]
-    .iter()
-    .any(|needle| e.contains(needle))
+/// The message to edit is gone: the server says there is no such event (by its error code,
+/// never its text, which a gateway may word as it likes).
+fn is_missing_original(error: &mxbot_common::matrix_sdk::Error) -> bool {
+    matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound))
+}
+
+/// One edit of one message in one room, with this text: its transaction ID.
+fn edit_transaction_id(room_id: &str, event_id: &EventId, plain: &str) -> OwnedTransactionId {
+    let key = format!("edit|{event_id}|{plain}");
+    let id = stable_alert_transaction_id(&key, room_id);
+    OwnedTransactionId::from(id.as_str().replacen("radar-alert-", "radar-edit-", 1))
 }
 
 /// Append an all-clear notice to the original warning content.

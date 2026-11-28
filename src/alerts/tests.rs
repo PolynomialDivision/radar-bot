@@ -456,17 +456,6 @@ fn dwd_related_weather_events_share_lifecycle_families() {
 }
 
 #[test]
-fn dwd_edit_error_classifies_missing_original_events() {
-    assert!(looks_like_missing_matrix_event(
-        "M_NOT_FOUND: event not found"
-    ));
-    assert!(looks_like_missing_matrix_event("unknown event id"));
-    assert!(!looks_like_missing_matrix_event(
-        "temporary network timeout"
-    ));
-}
-
-#[test]
 fn dwd_secondary_note_distinguishes_overlap_and_followup() {
     let primary = json!({
         "event": "EXTREME HITZE",
@@ -938,4 +927,130 @@ async fn without_a_home_profile_the_dwd_file_is_still_asked_for() {
     task.abort();
 
     assert_eq!(recorded.calls(), vec![format!("GET {DWD_WARNINGS_URL}")]);
+}
+
+// ── Editing a warning in a room, against a mock homeserver ───────────────────
+
+mod edit_in_a_room {
+    use mxbot_common::matrix_sdk::{
+        authentication::matrix::MatrixSession, config::RequestConfig, Client, Room, SessionMeta,
+        SessionTokens,
+    };
+    use serde_json::json;
+    use wiremock::{
+        matchers::{method, path_regex},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    use super::super::post::{edit_in_rooms, DwdEditResult};
+
+    const ROOM: &str = "!room:example.org";
+
+    /// A joined, unencrypted room on `server`, with a client that does not retry by itself.
+    async fn room_on(server: &MockServer) -> Room {
+        Mock::given(method("GET"))
+            .and(path_regex(r"/versions$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions": ["v1.11"]})))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/sync$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "next_batch": "b1",
+                "rooms": {"join": {ROOM: {"timeline": {"events": []}, "state": {"events": []}}}},
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state/m\.room\.encryption"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "no encryption"})),
+            )
+            .mount(server)
+            .await;
+        let client = Client::builder()
+            .homeserver_url(server.uri())
+            .request_config(RequestConfig::new().disable_retry())
+            .build()
+            .await
+            .unwrap();
+        client
+            .restore_session(MatrixSession {
+                meta: SessionMeta {
+                    user_id: "@radar:example.org".try_into().unwrap(),
+                    device_id: "RADAR".into(),
+                },
+                tokens: SessionTokens {
+                    access_token: "token".to_owned(),
+                    refresh_token: None,
+                },
+            })
+            .await
+            .unwrap();
+        client.sync_once(Default::default()).await.unwrap();
+        let room_id: mxbot_common::matrix_sdk::ruma::OwnedRoomId = ROOM.try_into().unwrap();
+        client.get_room(&room_id).unwrap()
+    }
+
+    fn ids() -> String {
+        json!({ROOM: "$warning:example.org"}).to_string()
+    }
+
+    async fn sends(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().contains("/send/m.room.message/"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_warning_that_is_gone_is_missing() {
+        let server = MockServer::start().await;
+        let room = room_on(&server).await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/send/m\.room\.message/"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"errcode": "M_NOT_FOUND", "error": "Event not found"})),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            edit_in_rooms(&[room], &ids(), "update", "update").await,
+            DwdEditResult::MissingOriginal
+        );
+        assert_eq!(sends(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_overloaded_server_is_asked_again_whatever_its_text_says() {
+        let server = MockServer::start().await;
+        let room = room_on(&server).await;
+        // a gateway whose text happens to say "not found": no answer about the warning
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/send/m\.room\.message/"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_json(json!({"errcode": "M_UNKNOWN", "error": "upstream not found"})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/send/m\.room\.message/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"event_id": "$edit:example.org"})),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            edit_in_rooms(&[room], &ids(), "update", "update").await,
+            DwdEditResult::Ok
+        );
+        assert_eq!(sends(&server).await, 2);
+    }
 }
