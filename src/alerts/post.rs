@@ -3,15 +3,10 @@
 use std::collections::HashMap;
 
 use mxbot_common::{
-    matrix_sdk::ruma::{
-        api::error::ErrorKind,
-        events::{
-            relation::{InReplyTo, Reply},
-            room::message::{Relation, ReplacementMetadata, RoomMessageEventContent},
-        },
-        EventId, OwnedEventId, OwnedTransactionId,
-    },
+    format::{Message, Notify},
+    matrix_sdk::ruma::{api::error::ErrorKind, EventId, OwnedEventId, OwnedTransactionId},
     matrix_sdk::Room,
+    send::{self, SendKey},
     Bot,
 };
 use tracing::{error, warn};
@@ -127,15 +122,12 @@ impl AlertRooms for Bot {
         let mut all_ok = true;
         for room in self.broadcast_rooms() {
             let txn_id = stable_alert_transaction_id(alert_key, room.room_id().as_str());
-            let mut content = RoomMessageEventContent::text_html(plain, html);
-            if let Some(original) = reply_to
+            let original = reply_to
                 .get(room.room_id().as_str())
-                .and_then(|id| id.parse::<OwnedEventId>().ok())
-            {
-                content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(original))));
-            }
+                .and_then(|id| id.parse::<OwnedEventId>().ok());
+            let content = alert_content(plain, html, original);
             // retried with the same transaction ID: a lost answer posts no second alert
-            match mxbot_common::send::send_with_retry_txn(&room, content, &txn_id).await {
+            match send::post(&room, &content, &SendKey::stored(txn_id)).await {
                 Ok(event_id) => {
                     event_ids.insert(room.room_id().to_string(), event_id.to_string());
                 }
@@ -188,11 +180,10 @@ pub(crate) async fn edit_in_rooms(
             }
         };
         let txn_id = edit_transaction_id(&room_id, &event_id, new_plain);
-        let edited = RoomMessageEventContent::text_html(new_plain, new_html)
-            .make_replacement(ReplacementMetadata::new(event_id, None));
+        let edited = alert_edit(new_plain, new_html, event_id);
         // retried like a post; the same edit sent again (the next poll, after a lost answer)
         // is the same event
-        if let Err(e) = mxbot_common::send::send_with_retry_txn(room, edited, &txn_id).await {
+        if let Err(e) = send::post(room, &edited, &SendKey::stored(txn_id)).await {
             error!("Failed to edit alert message in {room_id}: {e}");
             all_ok = false;
             if is_missing_original(&e) {
@@ -218,6 +209,21 @@ pub(super) async fn post_alert_to_rooms(
     html: &str,
 ) -> (bool, HashMap<String, String>) {
     client.post(alert_key, plain, html, &HashMap::new()).await
+}
+
+/// A warning message; with `original`, an answer to the warning it follows up. The text is
+/// the bot's HTML with the sources' words escaped; it notifies nobody.
+pub(super) fn alert_content(plain: &str, html: &str, original: Option<OwnedEventId>) -> Message {
+    let message = Message::html(plain, html);
+    match original {
+        Some(original) => message.reply_to(&original),
+        None => message,
+    }
+}
+
+/// The edit of the warning `event_id` to `plain`/`html` (it notified nobody, nor does the edit).
+pub(super) fn alert_edit(plain: &str, html: &str, event_id: OwnedEventId) -> Message {
+    Message::html(plain, html).edit(&event_id, Notify::Everyone)
 }
 
 pub(super) fn stable_alert_transaction_id(alert_key: &str, room_id: &str) -> OwnedTransactionId {

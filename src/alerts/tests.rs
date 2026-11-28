@@ -1054,3 +1054,56 @@ mod edit_in_a_room {
         assert_eq!(sends(&server).await, 2);
     }
 }
+
+// ── What a warning, its update and its edit send ────────────────────────────
+
+fn alert_json(plain: &str, html: &str, original: Option<&str>) -> serde_json::Value {
+    let original = original.map(|id| id.parse().unwrap());
+    alert_content(plain, html, original).to_json(None)
+}
+
+fn edit_json(plain: &str, html: &str) -> serde_json::Value {
+    alert_edit(plain, html, "$warning:example.org".parse().unwrap()).to_json(None)
+}
+
+#[test]
+fn what_a_warning_its_follow_up_and_its_edit_send() {
+    let (plain, html) = format_alert("DWD", "Sturm", "Böen bis 90 km/h", None);
+    // as before, with the m.mentions the port always sets
+    let body = json!({"msgtype": "m.text", "body": plain, "format": "org.matrix.custom.html",
+                      "formatted_body": html, "m.mentions": {}});
+    assert_eq!(alert_json(&plain, &html, None), body);
+    let mut follow_up = body.clone();
+    follow_up["m.relates_to"] = json!({"m.in_reply_to": {"event_id": "$warning:example.org"}});
+    assert_eq!(
+        alert_json(&plain, &html, Some("$warning:example.org")),
+        follow_up
+    );
+    let mut edit = json!({"msgtype": "m.text", "body": format!("* {plain}"),
+                          "format": "org.matrix.custom.html",
+                          "formatted_body": format!("* {html}"), "m.mentions": {}});
+    edit["m.new_content"] = body.clone();
+    edit["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$warning:example.org"});
+    assert_eq!(edit_json(&plain, &html), edit);
+}
+
+#[test]
+fn a_warnings_words_are_shown_as_they_are_and_mention_nobody() {
+    let nasty = "@eve:example.org **now** [click](https://evil.example) <b>x</b>";
+    let (plain, html) = format_alert("DWD", nasty, nasty, None);
+    let sent = alert_content(&plain, &html, None).to_json(None);
+    assert!(sent["body"].as_str().unwrap().contains(nasty));
+    let html = sent["formatted_body"].as_str().unwrap();
+    assert!(
+        html.contains(
+            "@eve:example.org **now** [click](https://evil.example) &lt;b&gt;x&lt;/b&gt;"
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("<a ") && !html.contains("<b>x"), "{html}");
+    assert_eq!(sent["m.mentions"], json!({}));
+    let (plain, html) = format_dwd_allclear(nasty, "Berlin");
+    let sent = alert_content(&plain, &html, None).to_json(None);
+    assert!(!sent["formatted_body"].as_str().unwrap().contains("<a "));
+    assert_eq!(sent["m.mentions"], json!({}));
+}

@@ -50,14 +50,14 @@ use mxbot_common::command::{Commands, Parsed, Spec};
 use mxbot_common::{
     admin::Dispatch,
     clock::Zone,
+    format::Message,
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
-        ruma::events::room::message::{
-            MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
-        },
+        ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
         Room, RoomState,
     },
     schedule::{self, Delivered},
+    send::{self, SendKey},
     supervise::{self, supervise, supervise_ticking, Alive},
     Bot,
 };
@@ -71,7 +71,7 @@ use tracing::{error, info, warn};
 /// requeue the items so they appear in the next digest.
 pub(crate) async fn post_to_rooms(bot: &Bot, plain: &str, html: &str) -> bool {
     let failed = bot
-        .broadcast(RoomMessageEventContent::text_html(plain, html))
+        .broadcast_message(&Message::html(plain, html), &SendKey::fresh())
         .await;
     for (room, e) in &failed {
         error!("Failed to post to {room}: {e}");
@@ -99,13 +99,8 @@ pub(crate) async fn post_slot(
     key: &str,
     deadline: std::time::Instant,
 ) -> Delivered {
-    let delivered = schedule::post(
-        bot.broadcast_rooms(),
-        RoomMessageEventContent::text_html(plain, html),
-        key,
-        deadline,
-    )
-    .await;
+    let message = Message::html(plain, html);
+    let delivered = schedule::post_message(bot.broadcast_rooms(), &message, key, deadline).await;
     for (room, e) in &delivered.failed {
         error!("Failed to post to {room}: {e}");
     }
@@ -254,8 +249,7 @@ async fn tell_admins(bot: &Bot, text: &str) {
         return;
     }
     for room in chats {
-        let content = RoomMessageEventContent::text_plain(text);
-        if let Err(e) = mxbot_common::send::send_with_retry(&room, content).await {
+        if let Err(e) = send::post(&room, &Message::plain(text), &SendKey::fresh()).await {
             error!("Failed to tell the admins in {}: {e}", room.room_id());
         }
     }
@@ -474,13 +468,13 @@ async fn main() -> Result<()> {
                 match COMMANDS.parse_as(&text.body, || bot.is_admin(&ev.sender)) {
                     Parsed::Run(command) if command.is("source-stats") => {
                         let reply = source_stats_reply(&db, command.rest, &source_configs).await;
-                        room.send(RoomMessageEventContent::text_plain(reply))
+                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
                             .await
                             .ok();
                     }
                     Parsed::Run(command) if command.is("radar") => {
                         let reply = radar_reply(&db, command.rest, &store_dir).await;
-                        room.send(RoomMessageEventContent::text_plain(reply))
+                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
                             .await
                             .ok();
                     }
