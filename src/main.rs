@@ -48,16 +48,12 @@ use std::sync::Arc;
 use store::Db;
 
 use anyhow::Result;
-use mxbot_common::command::{Commands, Parsed, Spec};
+use mxbot_common::command::{Commands, Spec};
 use mxbot_common::{
-    admin::Dispatch,
     clock::Zone,
+    dispatch::{Call, Command, Event, InboundBuilder},
     format::Message,
-    matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
-        Room, RoomState,
-    },
+    matrix_sdk::Room,
     schedule::{self, Delivered},
     send::{self, SendKey},
     supervise::{self, supervise, supervise_ticking, Alive},
@@ -409,6 +405,7 @@ pub(crate) fn bluesky_context(config: &Config) -> Option<sources::BlueskyContext
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     let args = Args::parse(std::env::args().skip(1))?;
     if args.check_config {
         if let Err(e) = check_config(&args.config) {
@@ -448,7 +445,9 @@ async fn main() -> Result<()> {
         |alive| retention_loop(db.clone(), alive),
     );
 
-    install_handlers(&bot, db.clone(), source_configs.clone(), store_dir.clone());
+    inbound(&bot, db.clone(), source_configs.clone(), store_dir.clone())
+        .start()
+        .await?;
 
     info!("Performing initial sync...");
     bot.initial_sync().await;
@@ -740,58 +739,44 @@ impl Measured {
     }
 }
 
-/// The handler: `!source-stats` and `!radar` from admins, in any room the bot is in.
-fn install_handlers(
+/// What the bot receives (the admin console runs in the pipeline): `!source-stats` and
+/// `!radar` from admins, in any room the bot is in.
+fn inbound(
     bot: &Bot,
     db: Db,
     source_configs: Arc<Vec<SourceConfig>>,
     store_dir: std::path::PathBuf,
-) {
-    bot.client.add_event_handler({
-        let bot = bot.clone();
-        let db = db.clone();
-        let store_dir = store_dir.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let bot = bot.clone();
-            let db = db.clone();
-            let source_configs = source_configs.clone();
-            let store_dir = store_dir.clone();
+) -> InboundBuilder {
+    bot.inbound()
+        .commands(COMMANDS)
+        .on_command(move |event: Event, command: Command| {
+            let (db, source_configs, store_dir) =
+                (db.clone(), source_configs.clone(), store_dir.clone());
             async move {
-                if ev.sender == bot.user_id || room.state() != RoomState::Joined {
-                    return;
-                }
-                if bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled {
-                    return;
-                }
-                let MessageType::Text(text) = &ev.content.msgtype else {
-                    return;
+                let reply = match &command.call {
+                    Call::Run { .. } if command.is("source-stats") => {
+                        source_stats_reply(&db, command.rest(), &source_configs).await
+                    }
+                    Call::Run { .. } if command.is("radar") => {
+                        radar_reply(&db, command.rest(), &store_dir).await
+                    }
+                    Call::Refused(_) => {
+                        warn!("Admin command from non-admin {}, ignored", event.sender);
+                        return;
+                    }
+                    _ => return,
                 };
-                match COMMANDS.parse_as(&text.body, || bot.is_admin(&ev.sender)) {
-                    Parsed::Run(command) if command.is("source-stats") => {
-                        let reply = source_stats_reply(&db, command.rest, &source_configs).await;
-                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
-                            .await
-                            .ok();
-                    }
-                    Parsed::Run(command) if command.is("radar") => {
-                        let reply = radar_reply(&db, command.rest, &store_dir).await;
-                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
-                            .await
-                            .ok();
-                    }
-                    Parsed::Refused(_) => {
-                        warn!("Admin command from non-admin {}, ignored", ev.sender);
-                    }
-                    _ => {}
-                }
+                send::post(&event.room, &Message::plain(reply), &SendKey::fresh())
+                    .await
+                    .ok();
             }
-        }
-    });
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mxbot_common::command::Parsed;
 
     fn args(list: &[&str]) -> Result<Args> {
         Args::parse(list.iter().map(|s| (*s).to_owned()))

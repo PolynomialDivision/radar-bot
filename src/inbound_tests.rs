@@ -7,7 +7,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
         TransactionId, UserId,
     },
-    testing::{events, security, sync_timeline, Homeserver},
+    testing::{deliver, events, security, Homeserver},
 };
 
 const HOUSE: &str = "!house:example.org";
@@ -19,6 +19,7 @@ const ALICE: &str = "@alice:example.org";
 struct Radar {
     server: Homeserver,
     bot: Bot,
+    inbound: mxbot_common::dispatch::Inbound,
     store: PathBuf,
 }
 
@@ -53,21 +54,29 @@ async fn radar_bot() -> Radar {
         .await;
     server.accept_sends().await;
     let db = Db::open(&store.join("items.db")).unwrap();
-    install_handlers(&bot, db, Arc::new(Vec::new()), store.clone());
-    Radar { server, bot, store }
+    let inbound = inbound(&bot, db, Arc::new(Vec::new()), store.clone())
+        .start()
+        .await
+        .unwrap();
+    Radar {
+        server,
+        bot,
+        inbound,
+        store,
+    }
 }
 
 impl Radar {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent, as (room, first line), sorted.
@@ -187,3 +196,17 @@ async fn what_the_bot_answers_and_what_not() {
 }
 
 const RADAR_USAGE: &str = "🔍 !radar vergleich [Tage] · !radar korpus <Wörter>";
+
+#[tokio::test]
+async fn a_command_the_server_sends_twice_is_answered_once() {
+    let radar = radar_bot().await;
+    let asked = || {
+        from(HOUSE, ADMIN)
+            .text_msg("!source-stats")
+            .event_id(event_id!("$asked"))
+            .into_raw_sync()
+    };
+    radar.deliver(HOUSE, vec![asked()]).await;
+    radar.deliver(HOUSE, vec![asked()]).await;
+    assert_eq!(radar.sent().await, [line(HOUSE, STATS)]);
+}
