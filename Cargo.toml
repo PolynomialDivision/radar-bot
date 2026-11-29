@@ -35,5 +35,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Its background loops still end the bot on a panic (mxbot_common::supervise).
 
 [dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for what the bot receives.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 # Tests of the live transport against a local server (fetch.rs only).
 wiremock = "0.6"

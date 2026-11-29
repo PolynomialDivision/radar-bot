@@ -13,6 +13,8 @@ mod filter;
 mod geo;
 #[cfg(test)]
 mod hostile_input;
+#[cfg(test)]
+mod inbound_tests;
 mod model;
 mod pipeline;
 mod policy;
@@ -446,46 +448,7 @@ async fn main() -> Result<()> {
         |alive| retention_loop(db.clone(), alive),
     );
 
-    bot.client.add_event_handler({
-        let bot = bot.clone();
-        let db = db.clone();
-        let store_dir = store_dir.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let bot = bot.clone();
-            let db = db.clone();
-            let source_configs = source_configs.clone();
-            let store_dir = store_dir.clone();
-            async move {
-                if ev.sender == bot.user_id || room.state() != RoomState::Joined {
-                    return;
-                }
-                if bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled {
-                    return;
-                }
-                let MessageType::Text(text) = &ev.content.msgtype else {
-                    return;
-                };
-                match COMMANDS.parse_as(&text.body, || bot.is_admin(&ev.sender)) {
-                    Parsed::Run(command) if command.is("source-stats") => {
-                        let reply = source_stats_reply(&db, command.rest, &source_configs).await;
-                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
-                            .await
-                            .ok();
-                    }
-                    Parsed::Run(command) if command.is("radar") => {
-                        let reply = radar_reply(&db, command.rest, &store_dir).await;
-                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
-                            .await
-                            .ok();
-                    }
-                    Parsed::Refused(_) => {
-                        warn!("Admin command from non-admin {}, ignored", ev.sender);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    });
+    install_handlers(&bot, db.clone(), source_configs.clone(), store_dir.clone());
 
     info!("Performing initial sync...");
     bot.initial_sync().await;
@@ -775,6 +738,55 @@ impl Measured {
             poll_loop(ctx, db.clone(), sources, minutes, bluesky, links, alive)
         });
     }
+}
+
+/// The handler: `!source-stats` and `!radar` from admins, in any room the bot is in.
+fn install_handlers(
+    bot: &Bot,
+    db: Db,
+    source_configs: Arc<Vec<SourceConfig>>,
+    store_dir: std::path::PathBuf,
+) {
+    bot.client.add_event_handler({
+        let bot = bot.clone();
+        let db = db.clone();
+        let store_dir = store_dir.clone();
+        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
+            let bot = bot.clone();
+            let db = db.clone();
+            let source_configs = source_configs.clone();
+            let store_dir = store_dir.clone();
+            async move {
+                if ev.sender == bot.user_id || room.state() != RoomState::Joined {
+                    return;
+                }
+                if bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled {
+                    return;
+                }
+                let MessageType::Text(text) = &ev.content.msgtype else {
+                    return;
+                };
+                match COMMANDS.parse_as(&text.body, || bot.is_admin(&ev.sender)) {
+                    Parsed::Run(command) if command.is("source-stats") => {
+                        let reply = source_stats_reply(&db, command.rest, &source_configs).await;
+                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
+                            .await
+                            .ok();
+                    }
+                    Parsed::Run(command) if command.is("radar") => {
+                        let reply = radar_reply(&db, command.rest, &store_dir).await;
+                        send::post(&room, &Message::plain(reply), &SendKey::fresh())
+                            .await
+                            .ok();
+                    }
+                    Parsed::Refused(_) => {
+                        warn!("Admin command from non-admin {}, ignored", ev.sender);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

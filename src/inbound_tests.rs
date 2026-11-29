@@ -1,0 +1,189 @@
+//! What reaches the bot and what it answers, against the mock homeserver.
+
+use super::*;
+use mxbot_common::{
+    matrix_sdk::ruma::{
+        event_id, events::room::message::RoomMessageEventContentWithoutRelation,
+        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
+        TransactionId, UserId,
+    },
+    testing::{events, security, sync_timeline, Homeserver},
+};
+
+const HOUSE: &str = "!house:example.org";
+const ELSEWHERE: &str = "!elsewhere:example.org";
+const ADMIN_DM: &str = "!admin-dm:example.org";
+const ADMIN: &str = "@admin:example.org";
+const ALICE: &str = "@alice:example.org";
+
+struct Radar {
+    server: Homeserver,
+    bot: Bot,
+    store: PathBuf,
+}
+
+impl Drop for Radar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+/// The bot in a house room, another room and an admin's direct chat, with an empty item
+/// database, receiving as `main` does.
+async fn radar_bot() -> Radar {
+    let server = Homeserver::new().await;
+    let store = std::env::temp_dir().join(format!("radar-inbound-{}", TransactionId::new()));
+    let bot = server
+        .start_bot(
+            &store,
+            &security(
+                "admin_users = [\"@admin:example.org\"]\nallowed_rooms = \"all\"\n[admin_dm]\nrequire_encryption = false",
+            ),
+        )
+        .await
+        .unwrap();
+    server.join(&bot, room(HOUSE)).await;
+    server.join(&bot, room(ELSEWHERE)).await;
+    server
+        .admin_dm(&bot, room(ADMIN_DM), &UserId::parse(ADMIN).unwrap())
+        .await;
+    server.accept_sends().await;
+    let db = Db::open(&store.join("items.db")).unwrap();
+    install_handlers(&bot, db, Arc::new(Vec::new()), store.clone());
+    Radar { server, bot, store }
+}
+
+impl Radar {
+    /// `events` in `room`, one sync, handled.
+    async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+        sync_timeline(
+            self.server.server(),
+            &self.bot.client,
+            room(room_id),
+            events,
+        )
+        .await;
+        self.server.settle().await;
+    }
+
+    /// What the bot sent, as (room, first line), sorted.
+    async fn sent(&self) -> Vec<(String, String)> {
+        let mut sent: Vec<_> = self
+            .server
+            .sent()
+            .await
+            .into_iter()
+            .map(|sent| (sent.room.to_string(), sent.first_line().to_owned()))
+            .collect();
+        sent.sort();
+        sent
+    }
+}
+
+fn from(
+    room_id: &str,
+    sender: &str,
+) -> mxbot_common::testing::sdk_test::event_factory::EventFactory {
+    events(room(room_id), &UserId::parse(sender).unwrap())
+}
+
+fn line(room: &str, first: &str) -> (String, String) {
+    (room.to_owned(), first.to_owned())
+}
+
+const STATS: &str = "📊 Source stats, last 24h";
+
+#[tokio::test]
+async fn what_the_bot_answers_and_what_not() {
+    let radar = radar_bot().await;
+    let own = radar.bot.user_id.to_string();
+    let admin = from(HOUSE, ADMIN);
+    let two_days_ago = from(HOUSE, ADMIN)
+        .server_ts(u64::from(MilliSecondsSinceUnixEpoch::now().0) - 2 * 24 * 3600 * 1000);
+    radar
+        .deliver(
+            HOUSE,
+            vec![
+                admin
+                    .text_msg("!source-stats")
+                    .event_id(event_id!("$stats"))
+                    .into_raw_sync(),
+                from(HOUSE, &own)
+                    .text_msg("!source-stats")
+                    .event_id(event_id!("$own"))
+                    .into_raw_sync(),
+                from(HOUSE, ALICE)
+                    .text_msg("!source-stats")
+                    .event_id(event_id!("$not-admin"))
+                    .into_raw_sync(),
+                admin
+                    .text_msg("* !source-stats")
+                    .edit(
+                        event_id!("$stats"),
+                        RoomMessageEventContentWithoutRelation::text_plain("!source-stats"),
+                    )
+                    .event_id(event_id!("$edit"))
+                    .into_raw_sync(),
+                admin
+                    .text_msg("> <@bob:example.org> hi\n\n!source-stats")
+                    .event_id(event_id!("$reply"))
+                    .into_raw_sync(),
+                admin
+                    .notice("!source-stats")
+                    .event_id(event_id!("$notice"))
+                    .into_raw_sync(),
+                admin
+                    .text_msg("!Source-Stats 48")
+                    .event_id(event_id!("$case"))
+                    .into_raw_sync(),
+                two_days_ago
+                    .text_msg("!radar")
+                    .event_id(event_id!("$old"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    // any room the bot is in, the admin's direct chat too; the console answers its own
+    radar
+        .deliver(
+            ELSEWHERE,
+            vec![from(ELSEWHERE, ADMIN)
+                .text_msg("!source-stats 2")
+                .event_id(event_id!("$elsewhere"))
+                .into_raw_sync()],
+        )
+        .await;
+    radar
+        .deliver(
+            ADMIN_DM,
+            vec![
+                from(ADMIN_DM, ADMIN)
+                    .text_msg("!source-stats")
+                    .event_id(event_id!("$dm"))
+                    .into_raw_sync(),
+                from(ADMIN_DM, "@carol:example.org")
+                    .text_msg("!source-stats")
+                    .event_id(event_id!("$dm-stranger"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    // the reply is answered: the table reads past a reply's quoted fallback
+    assert_eq!(
+        radar.sent().await,
+        [
+            line(ADMIN_DM, STATS),
+            line(ELSEWHERE, "📊 Source stats, last 2h"),
+            line(HOUSE, STATS),
+            line(HOUSE, STATS),
+            line(HOUSE, "📊 Source stats, last 48h"),
+            line(HOUSE, RADAR_USAGE),
+        ]
+    );
+}
+
+const RADAR_USAGE: &str = "🔍 !radar vergleich [Tage] · !radar korpus <Wörter>";
