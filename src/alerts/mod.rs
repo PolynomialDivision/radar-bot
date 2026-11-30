@@ -23,7 +23,7 @@ use crate::fetch::{FetchError, Http, Response};
 use crate::store::Db;
 use dwd::check_dwd_weather_warnings;
 use nina::check_nina;
-pub(crate) use post::AlertRooms;
+pub(crate) use post::{AlertRooms, Rooms};
 use quakes::{check_gdacs, check_usgs};
 
 const DWD_ACTIVE_RECONCILE_INTERVAL: Duration = Duration::from_secs(60 * 60);

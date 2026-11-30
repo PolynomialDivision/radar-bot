@@ -600,8 +600,9 @@ impl Loops {
                 poll_interval_secs: emergency.poll_interval_secs,
                 quakes: emergency.quakes,
             };
+            let rooms = alerts::Rooms::new(bot.clone());
             supervise_ticking("radar alerts", within, |alive| {
-                alerts::alert_loop(bot.clone(), http.clone(), db.clone(), config, alive)
+                alerts::alert_loop(rooms.clone(), http.clone(), db.clone(), config, alive)
             });
         }
 

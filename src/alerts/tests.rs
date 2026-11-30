@@ -794,7 +794,13 @@ impl AlertRooms for Recorder {
         (true, HashMap::from([("!room:test".to_owned(), event)]))
     }
 
-    async fn edit(&self, _event_ids_json: &str, plain: &str, _html: &str) -> DwdEditResult {
+    async fn edit(
+        &self,
+        _id: &str,
+        _event_ids_json: &str,
+        plain: &str,
+        _html: &str,
+    ) -> DwdEditResult {
         self.edits.lock().unwrap().push(plain.to_owned());
         DwdEditResult::Ok
     }
@@ -942,7 +948,7 @@ mod edit_in_a_room {
         Mock, MockServer, ResponseTemplate,
     };
 
-    use super::super::post::{edit_in_rooms, DwdEditResult};
+    use super::super::post::{edit_in_rooms, DwdEditResult, Wanted, Warnings};
 
     const ROOM: &str = "!room:example.org";
 
@@ -1057,11 +1063,13 @@ mod edit_in_a_room {
     /// The bot's side of editing warnings in one room; a restart starts it anew.
     struct Radar {
         room: Room,
+        warnings: Warnings,
     }
 
     impl Radar {
         fn on(room: Room) -> Self {
-            Self { room }
+            let warnings = Wanted::live(room.client());
+            Self { room, warnings }
         }
 
         fn restarted(self) -> Self {
@@ -1069,8 +1077,9 @@ mod edit_in_a_room {
         }
 
         /// Edit the warning `id` (posted as `ids` names) to `text`.
-        async fn edit(&self, _id: &str, ids: &str, text: &str) -> DwdEditResult {
-            edit_in_rooms(std::slice::from_ref(&self.room), ids, text, text).await
+        async fn edit(&self, id: &str, ids: &str, text: &str) -> DwdEditResult {
+            let rooms = std::slice::from_ref(&self.room);
+            edit_in_rooms(&self.warnings, rooms, id, ids, text, text).await
         }
     }
 

@@ -110,8 +110,14 @@ pub(super) async fn check_nina(
                 Some(active) => {
                     let (plain, html) =
                         append_allclear_to_warning(&active.original_plain, &active.original_html);
-                    match edit_alert_message_in_rooms(client, &active.event_ids_json, &plain, &html)
-                        .await
+                    match edit_alert_message_in_rooms(
+                        client,
+                        &active_key,
+                        &active.event_ids_json,
+                        &plain,
+                        &html,
+                    )
+                    .await
                     {
                         DwdEditResult::Ok => {
                             db.mark_nina_allclear_sent(&active_key).await?;
@@ -161,7 +167,15 @@ pub(super) async fn check_nina(
                 }
                 info!("ESCALATION posted [nina]: {headline}");
             }
-            match edit_alert_message_in_rooms(client, &active.event_ids_json, &plain, &html).await {
+            match edit_alert_message_in_rooms(
+                client,
+                &active_key,
+                &active.event_ids_json,
+                &plain,
+                &html,
+            )
+            .await
+            {
                 DwdEditResult::Ok => {
                     db.mark_nina_alert_posted(
                         &active_key,

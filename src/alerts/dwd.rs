@@ -213,7 +213,8 @@ pub(super) async fn check_dwd_weather_warnings(
                             Some("https://www.dwd.de/DE/wetter/warnungen_gemeinden/warnWetter_node.html"),
                         );
                         let edit_result =
-                            edit_alert_message_in_rooms(client, ids_json, &p, &h).await;
+                            edit_alert_message_in_rooms(client, &primary_id, ids_json, &p, &h)
+                                .await;
                         (p, h, edit_result)
                     }
                     // No event IDs stored (pre-upgrade row): can't edit.
@@ -279,7 +280,14 @@ pub(super) async fn check_dwd_weather_warnings(
                             "https://www.dwd.de/DE/wetter/warnungen_gemeinden/warnWetter_node.html",
                         ),
                     );
-                    match edit_alert_message_in_rooms(client, ids_json, &new_plain, &new_html).await
+                    match edit_alert_message_in_rooms(
+                        client,
+                        &primary_id,
+                        ids_json,
+                        &new_plain,
+                        &new_html,
+                    )
+                    .await
                     {
                         DwdEditResult::Ok => {
                             db.update_dwd_active_warning(
@@ -406,8 +414,14 @@ pub(super) async fn check_dwd_weather_warnings(
                                 .unwrap_or(event_key),
                         )
                     };
-                    match edit_alert_message_in_rooms(client, ids_json, &edit_plain, &edit_html)
-                        .await
+                    match edit_alert_message_in_rooms(
+                        client,
+                        old_id,
+                        ids_json,
+                        &edit_plain,
+                        &edit_html,
+                    )
+                    .await
                     {
                         DwdEditResult::Ok => {
                             // Store new_plain (without the footer) so future all-clear appends cleanly.
@@ -584,7 +598,7 @@ pub(super) async fn check_dwd_weather_warnings(
         ) {
             (Some(ids_json), Some(orig_plain), Some(orig_html)) => {
                 let (new_plain, new_html) = append_allclear_to_warning(orig_plain, orig_html);
-                edit_alert_message_in_rooms(client, ids_json, &new_plain, &new_html).await
+                edit_alert_message_in_rooms(client, id, ids_json, &new_plain, &new_html).await
             }
             _ => {
                 let (plain, html) = format_dwd_allclear(&prev.headline, &prev.region);

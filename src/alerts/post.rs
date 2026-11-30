@@ -1,11 +1,16 @@
 //! Posting, editing and formatting warning messages.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use mxbot_common::{
     format::{Message, Notify},
-    matrix_sdk::ruma::{api::error::ErrorKind, EventId, OwnedEventId, OwnedTransactionId},
-    matrix_sdk::Room,
+    live::{self, Edited, Live, Purpose, Shown, View},
+    matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId},
+    matrix_sdk::{Client, Room},
+    outbox::{memory::MemoryStore, Outbox, Policy},
     send::{self, SendKey},
     Bot,
 };
@@ -94,9 +99,10 @@ pub(crate) trait AlertRooms: Sync {
         reply_to: &HashMap<String, String>,
     ) -> impl std::future::Future<Output = (bool, HashMap<String, String>)> + Send;
 
-    /// Edits the messages `event_ids_json` (room_id → event_id) names.
+    /// Edits the messages of the warning `id` that `event_ids_json` (room_id → event_id) names.
     fn edit(
         &self,
+        id: &str,
         event_ids_json: &str,
         plain: &str,
         html: &str,
@@ -110,7 +116,25 @@ pub(crate) trait AlertRooms: Sync {
     ) -> impl std::future::Future<Output = bool> + Send;
 }
 
-impl AlertRooms for Bot {
+/// The bot's broadcast rooms, and its warnings there that it edits in place.
+#[derive(Clone)]
+pub(crate) struct Rooms {
+    pub bot: Bot,
+    pub warnings: Warnings,
+}
+
+impl Rooms {
+    pub(crate) fn new(bot: Bot) -> Self {
+        let warnings = Wanted::live(bot.client.clone());
+        Self { bot, warnings }
+    }
+
+    fn broadcast_rooms(&self) -> Vec<Room> {
+        self.bot.broadcast_rooms()
+    }
+}
+
+impl AlertRooms for Rooms {
     async fn post(
         &self,
         alert_key: &str,
@@ -140,18 +164,111 @@ impl AlertRooms for Bot {
         (all_ok, event_ids)
     }
 
-    async fn edit(&self, event_ids_json: &str, new_plain: &str, new_html: &str) -> DwdEditResult {
-        edit_in_rooms(&self.broadcast_rooms(), event_ids_json, new_plain, new_html).await
+    async fn edit(
+        &self,
+        id: &str,
+        event_ids_json: &str,
+        new_plain: &str,
+        new_html: &str,
+    ) -> DwdEditResult {
+        let rooms = self.broadcast_rooms();
+        edit_in_rooms(
+            &self.warnings,
+            &rooms,
+            id,
+            event_ids_json,
+            new_plain,
+            new_html,
+        )
+        .await
     }
 
     async fn post_untracked(&self, plain: &str, html: &str) -> bool {
-        crate::post_to_rooms(self, plain, html).await
+        crate::post_to_rooms(&self.bot, plain, html).await
     }
 }
 
-/// Edit the alert messages `event_ids_json` (room_id → event_id) names, in those of `rooms`.
+/// The warnings the bot edits in place ([`live`]): an edit goes through it, in order per
+/// room, not at all when the message shows its text already, with the transaction ID of its
+/// text as before. Nothing on disk: the bot asks for an edit again on its next poll until it
+/// went out.
+pub(crate) type Warnings = Live<Wanted, MemoryStore>;
+
+/// What each warning is to show where (set with each edit), in memory.
+#[derive(Clone, Default)]
+pub(crate) struct Wanted(Arc<Mutex<HashMap<String, Edit>>>);
+
+struct Edit {
+    events: Vec<(OwnedRoomId, OwnedEventId)>,
+    plain: String,
+    html: String,
+}
+
+impl Wanted {
+    fn set(&self, id: &str, edit: Edit) {
+        self.0.lock().expect("wanted").insert(id.to_owned(), edit);
+    }
+
+    fn forget(&self, id: &str) {
+        self.0.lock().expect("wanted").remove(id);
+    }
+}
+
+impl live::Source for Wanted {
+    async fn shown(&self) -> Vec<Shown> {
+        let wanted = self.0.lock().expect("wanted");
+        wanted
+            .iter()
+            .flat_map(|(id, edit)| {
+                edit.events
+                    .iter()
+                    .map(|(room, event)| Shown::new(id.clone(), room, event))
+            })
+            .collect()
+    }
+
+    async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
+        // the bot posts its warnings itself; only edits go through here
+        if purpose == Purpose::Post {
+            return None;
+        }
+        let wanted = self.0.lock().expect("wanted");
+        let edit = wanted.get(id)?;
+        let (_, event) = edit.events.iter().find(|(r, _)| r == room)?;
+        let key = SendKey::stored(edit_transaction_id(room.as_str(), event, &edit.plain));
+        // a warning notified nobody, nor does its edit
+        Some(
+            View::new(Message::html(&edit.plain, &edit.html))
+                .notify(Notify::Everyone)
+                .edit_key(key),
+        )
+    }
+
+    async fn posted(&self, _id: &str, _room: &RoomId, _event: &EventId) {}
+}
+
+impl Wanted {
+    /// The warnings' edits, tried once per poll (the poll is the retry).
+    pub(crate) fn live(client: Client) -> Warnings {
+        let policy = Policy {
+            max_attempts: Some(1),
+            forget_done: true,
+            ..Policy::default()
+        };
+        Live::new(
+            client,
+            Wanted::default(),
+            Outbox::new("warning edits", MemoryStore::default()).with_policy(policy),
+        )
+    }
+}
+
+/// Edit the messages of the warning `id` that `event_ids_json` (room_id → event_id) names, in
+/// those of `rooms`, to `new_plain`/`new_html`.
 pub(crate) async fn edit_in_rooms(
+    warnings: &Warnings,
     rooms: &[Room],
+    id: &str,
     event_ids_json: &str,
     new_plain: &str,
     new_html: &str,
@@ -165,30 +282,50 @@ pub(crate) async fn edit_in_rooms(
     };
 
     let mut all_ok = true;
-    let mut missing_original = false;
+    let mut events = Vec::new();
     for room in rooms {
-        let room_id = room.room_id().to_string();
-        let Some(event_id_str) = map.get(&room_id) else {
+        let Some(event_id_str) = map.get(room.room_id().as_str()) else {
             continue;
         };
-        let event_id = match event_id_str.parse::<OwnedEventId>() {
-            Ok(id) => id,
+        match event_id_str.parse::<OwnedEventId>() {
+            Ok(event) => events.push((room.room_id().to_owned(), event)),
             Err(e) => {
                 warn!("Invalid event ID {event_id_str} for alert edit: {e}");
                 all_ok = false;
-                continue;
             }
-        };
-        let txn_id = edit_transaction_id(&room_id, &event_id, new_plain);
-        let edited = alert_edit(new_plain, new_html, event_id);
-        // retried like a post; the same edit sent again (the next poll, after a lost answer)
-        // is the same event
-        if let Err(e) = send::post(room, &edited, &SendKey::stored(txn_id)).await {
-            error!("Failed to edit alert message in {room_id}: {e}");
+        }
+    }
+    let edit = Edit {
+        events,
+        plain: new_plain.to_owned(),
+        html: new_html.to_owned(),
+    };
+    warnings.source().set(id, edit);
+    let mut missing_original = false;
+    match warnings.update_everywhere(id).await {
+        Ok(edited) => {
+            for (room_id, edited) in &edited {
+                match edited {
+                    Edited::Out => {}
+                    Edited::Gone => {
+                        error!("Failed to edit alert message in {room_id}: it is not there");
+                        all_ok = false;
+                        missing_original = true;
+                    }
+                    Edited::Waiting | Edited::GivenUp => {
+                        error!("Failed to edit alert message in {room_id}");
+                        all_ok = false;
+                    }
+                }
+            }
+            // nothing waits: the next poll asks again with what it wants then
+            if !edited.iter().any(|(_, e)| *e == Edited::Waiting) {
+                warnings.source().forget(id);
+            }
+        }
+        Err(e) => {
+            error!("Failed to edit alert messages: {e:#}");
             all_ok = false;
-            if is_missing_original(&e) {
-                missing_original = true;
-            }
         }
     }
     if all_ok {
@@ -221,7 +358,9 @@ pub(super) fn alert_content(plain: &str, html: &str, original: Option<OwnedEvent
     }
 }
 
-/// The edit of the warning `event_id` to `plain`/`html` (it notified nobody, nor does the edit).
+/// The edit of the warning `event_id` to `plain`/`html` (it notified nobody, nor does the edit):
+/// what [`Wanted`] renders, as it goes out.
+#[cfg(test)]
 pub(super) fn alert_edit(plain: &str, html: &str, event_id: OwnedEventId) -> Message {
     Message::html(plain, html).edit(&event_id, Notify::Everyone)
 }
@@ -246,17 +385,12 @@ pub(super) fn stable_alert_transaction_id(alert_key: &str, room_id: &str) -> Own
 /// messages that are gone from the room.
 pub(super) async fn edit_alert_message_in_rooms(
     client: &impl AlertRooms,
+    id: &str,
     event_ids_json: &str,
     new_plain: &str,
     new_html: &str,
 ) -> DwdEditResult {
-    client.edit(event_ids_json, new_plain, new_html).await
-}
-
-/// The message to edit is gone: the server says there is no such event (by its error code,
-/// never its text, which a gateway may word as it likes).
-fn is_missing_original(error: &mxbot_common::matrix_sdk::Error) -> bool {
-    matches!(error.client_api_error_kind(), Some(ErrorKind::NotFound))
+    client.edit(id, event_ids_json, new_plain, new_html).await
 }
 
 /// One edit of one message in one room, with this text: its transaction ID.
