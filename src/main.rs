@@ -60,7 +60,7 @@ use mxbot_common::{
     Bot,
 };
 
-use tokio::{time::sleep, time::Duration};
+use tokio::time::Duration;
 use tracing::{error, info, warn};
 
 // ── Posting ───────────────────────────────────────────────────────────────────
@@ -529,26 +529,31 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// Once a day: delete what has outlived its use ([`Db::apply_retention`]).
+/// Once a day, the first at the start: delete what has outlived its use
+/// ([`Db::apply_retention`]). A failure waits for the next day, as a success does.
 async fn retention_loop(db: Db, alive: Alive) {
     const DAY: Duration = Duration::from_secs(86_400);
-    alive.expect_every(DAY);
-    loop {
-        alive.tick();
-        match db.apply_retention(chrono::Utc::now().timestamp()).await {
-            Ok(n) => {
-                if n > 0 {
-                    info!("Retention: deleted {n} old row(s)");
+    let report = alive.clone();
+    schedule::Every::new("radar retention", DAY)
+        .run(Some(alive), move || {
+            let (db, alive) = (db.clone(), report.clone());
+            async move {
+                match db.apply_retention(chrono::Utc::now().timestamp()).await {
+                    Ok(n) => {
+                        if n > 0 {
+                            info!("Retention: deleted {n} old row(s)");
+                        }
+                        alive.ok();
+                    }
+                    Err(e) => {
+                        warn!("Retention failed: {e:#}");
+                        alive.failed(format!("{e:#}"));
+                    }
                 }
-                alive.ok();
+                schedule::Outcome::Done
             }
-            Err(e) => {
-                warn!("Retention failed: {e:#}");
-                alive.failed(format!("{e:#}"));
-            }
-        }
-        sleep(DAY).await;
-    }
+        })
+        .await
 }
 
 /// The loops that need the reference point (poll, weather, warnings) and what they run with.
