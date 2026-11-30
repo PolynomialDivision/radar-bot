@@ -853,4 +853,28 @@ mod tests {
         assert!(line.contains("local-police"), "{line}");
         assert!(line.ends_with("Local Police"), "{line}");
     }
+
+    /// The retention runs once at the start, reports it, expects a day between rounds, and does
+    /// not run again before then.
+    #[tokio::test]
+    async fn the_retention_runs_at_the_start_and_then_once_a_day() {
+        use mxbot_common::supervise::{report, snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("items.db")).unwrap();
+        let name = "radar retention under test";
+        let task = tokio::spawn(retention_loop(db, report(name)));
+        let status = || snapshot().into_iter().find(|t| t.name == name).unwrap();
+        for _ in 0..100 {
+            if status().ok_total > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        let t = status();
+        assert_eq!((t.ok_total, t.failed_total), (1, 0));
+        assert_eq!(t.expected, Some(Duration::from_secs(86_400)));
+        assert_eq!(t.next_due, None);
+    }
 }
