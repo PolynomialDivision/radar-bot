@@ -948,7 +948,7 @@ mod edit_in_a_room {
         Mock, MockServer, ResponseTemplate,
     };
 
-    use super::super::post::{edit_in_rooms, DwdEditResult, Wanted, Warnings};
+    use super::super::post::{edit_in_rooms, warnings, DwdEditResult, Warnings};
 
     const ROOM: &str = "!room:example.org";
 
@@ -1068,7 +1068,7 @@ mod edit_in_a_room {
 
     impl Radar {
         fn on(room: Room) -> Self {
-            let warnings = Wanted::live(room.client());
+            let warnings = warnings(room.client());
             Self { room, warnings }
         }
 

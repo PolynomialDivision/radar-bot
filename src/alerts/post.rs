@@ -1,16 +1,13 @@
 //! Posting, editing and formatting warning messages.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
 
 use mxbot_common::{
     format::{Message, Notify},
-    live::{self, Edited, Live, Purpose, Shown, View},
-    matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId},
+    live::{Edited, Given, Live, View},
+    matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId},
     matrix_sdk::{Client, Room},
-    outbox::{memory::MemoryStore, Outbox, Policy},
+    outbox::memory::MemoryStore,
     send::{self, SendKey},
     Bot,
 };
@@ -125,7 +122,7 @@ pub(crate) struct Rooms {
 
 impl Rooms {
     pub(crate) fn new(bot: Bot) -> Self {
-        let warnings = Wanted::live(bot.client.clone());
+        let warnings = warnings(bot.client.clone());
         Self { bot, warnings }
     }
 
@@ -190,77 +187,11 @@ impl AlertRooms for Rooms {
 
 /// The warnings the bot edits in place ([`live`]): an edit goes through it, in order per
 /// room, not at all when the message shows its text already, with the transaction ID of its
-/// text as before. Nothing on disk: the bot asks for an edit again on its next poll until it
-/// went out.
-pub(crate) type Warnings = Live<Wanted, MemoryStore>;
+/// text as before. Nothing on disk, each edit tried once: the bot asks again on its next poll.
+pub(crate) type Warnings = Live<Given, MemoryStore>;
 
-/// What each warning is to show where (set with each edit), in memory.
-#[derive(Clone, Default)]
-pub(crate) struct Wanted(Arc<Mutex<HashMap<String, Edit>>>);
-
-struct Edit {
-    events: Vec<(OwnedRoomId, OwnedEventId)>,
-    plain: String,
-    html: String,
-}
-
-impl Wanted {
-    fn set(&self, id: &str, edit: Edit) {
-        self.0.lock().expect("wanted").insert(id.to_owned(), edit);
-    }
-
-    fn forget(&self, id: &str) {
-        self.0.lock().expect("wanted").remove(id);
-    }
-}
-
-impl live::Source for Wanted {
-    async fn shown(&self) -> Vec<Shown> {
-        let wanted = self.0.lock().expect("wanted");
-        wanted
-            .iter()
-            .flat_map(|(id, edit)| {
-                edit.events
-                    .iter()
-                    .map(|(room, event)| Shown::new(id.clone(), room, event))
-            })
-            .collect()
-    }
-
-    async fn render(&self, id: &str, room: &RoomId, purpose: Purpose) -> Option<View> {
-        // the bot posts its warnings itself; only edits go through here
-        if purpose == Purpose::Post {
-            return None;
-        }
-        let wanted = self.0.lock().expect("wanted");
-        let edit = wanted.get(id)?;
-        let (_, event) = edit.events.iter().find(|(r, _)| r == room)?;
-        let key = SendKey::stored(edit_transaction_id(room.as_str(), event, &edit.plain));
-        // a warning notified nobody, nor does its edit
-        Some(
-            View::new(Message::html(&edit.plain, &edit.html))
-                .notify(Notify::Everyone)
-                .edit_key(key),
-        )
-    }
-
-    async fn posted(&self, _id: &str, _room: &RoomId, _event: &EventId) {}
-}
-
-impl Wanted {
-    /// The warnings' edits, tried once per poll (the poll is the retry).
-    pub(crate) fn live(client: Client) -> Warnings {
-        let policy = Policy {
-            max_attempts: Some(1),
-            forget_done: true,
-            ..Policy::default()
-        };
-        Live::new(
-            client,
-            Wanted::default(),
-            Outbox::new("warning edits", MemoryStore::default()).with_policy(policy),
-        )
-    }
+pub(crate) fn warnings(client: Client) -> Warnings {
+    Live::given("warning edits", client)
 }
 
 /// Edit the messages of the warning `id` that `event_ids_json` (room_id → event_id) names, in
@@ -282,45 +213,36 @@ pub(crate) async fn edit_in_rooms(
     };
 
     let mut all_ok = true;
-    let mut events = Vec::new();
+    let mut views = Vec::new();
     for room in rooms {
-        let Some(event_id_str) = map.get(room.room_id().as_str()) else {
+        let room_id = room.room_id();
+        let Some(event_id_str) = map.get(room_id.as_str()) else {
             continue;
         };
-        match event_id_str.parse::<OwnedEventId>() {
-            Ok(event) => events.push((room.room_id().to_owned(), event)),
+        let event = match event_id_str.parse::<OwnedEventId>() {
+            Ok(event) => event,
             Err(e) => {
                 warn!("Invalid event ID {event_id_str} for alert edit: {e}");
                 all_ok = false;
+                continue;
             }
-        }
+        };
+        let key = SendKey::stored(edit_transaction_id(room_id.as_str(), &event, new_plain));
+        // a warning notified nobody, nor does its edit
+        let view = View::new(Message::html(new_plain, new_html))
+            .notify(Notify::Everyone)
+            .edit_key(key);
+        views.push((room_id.to_owned(), event, view));
     }
-    let edit = Edit {
-        events,
-        plain: new_plain.to_owned(),
-        html: new_html.to_owned(),
-    };
-    warnings.source().set(id, edit);
     let mut missing_original = false;
-    match warnings.update_everywhere(id).await {
+    match warnings.edit_to(id, views).await {
         Ok(edited) => {
-            for (room_id, edited) in &edited {
-                match edited {
-                    Edited::Out => {}
-                    Edited::Gone => {
-                        error!("Failed to edit alert message in {room_id}: it is not there");
-                        all_ok = false;
-                        missing_original = true;
-                    }
-                    Edited::Waiting | Edited::GivenUp => {
-                        error!("Failed to edit alert message in {room_id}");
-                        all_ok = false;
-                    }
+            for (room_id, edited) in edited {
+                if edited != Edited::Out {
+                    error!("Failed to edit alert message in {room_id}: {edited:?}");
+                    all_ok = false;
+                    missing_original |= edited == Edited::Gone;
                 }
-            }
-            // nothing waits: the next poll asks again with what it wants then
-            if !edited.iter().any(|(_, e)| *e == Edited::Waiting) {
-                warnings.source().forget(id);
             }
         }
         Err(e) => {
@@ -359,7 +281,7 @@ pub(super) fn alert_content(plain: &str, html: &str, original: Option<OwnedEvent
 }
 
 /// The edit of the warning `event_id` to `plain`/`html` (it notified nobody, nor does the edit):
-/// what [`Wanted`] renders, as it goes out.
+/// what [`edit_in_rooms`] has [`live`] send.
 #[cfg(test)]
 pub(super) fn alert_edit(plain: &str, html: &str, event_id: OwnedEventId) -> Message {
     Message::html(plain, html).edit(&event_id, Notify::Everyone)
