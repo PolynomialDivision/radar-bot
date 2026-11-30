@@ -44,7 +44,9 @@ pub(crate) async fn run(config: Config, fixtures: Option<&Path>, db: Option<&Pat
     }
     let db = Db::open(&path)?;
 
-    let chunks = round(config, &http, &db, &digest_header()).await?;
+    // the zone the bot plans in: TZ, else Europe/Berlin
+    let zone = mxbot_common::clock::Zone::or_env(None)?;
+    let chunks = round(config, &http, &db, &digest_header(zone)).await?;
     if chunks.is_empty() {
         println!("(no digest: nothing passed the filters)");
     }

@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Local;
 use mxbot_common::clock::Zone;
 use mxbot_common::config::TimeOfDay;
 use mxbot_common::schedule::{Delivery, Job, Ledger, Outcome, Rule, Slot};
@@ -568,6 +567,7 @@ pub(crate) async fn digest_loop(
         warn!("Digest: could not seed the ledger: {e:#}");
     }
     let ledger = db.clone();
+    let zone = job.zone();
     schedule::run(job, ledger, alive, move |slot: Slot| {
         let client = client.clone();
         let db = db.clone();
@@ -575,6 +575,7 @@ pub(crate) async fn digest_loop(
             post_digest(
                 &client,
                 &db,
+                zone,
                 &slot,
                 min_score,
                 candidate_min_sources,
@@ -619,9 +620,9 @@ pub(crate) struct DigestChunk {
     pub(crate) guids: Vec<String>,
 }
 
-/// The header of the digest posted now.
-pub(crate) fn digest_header() -> String {
-    format!("Digest · {}", Local::now().format("%A, %d %b %Y"))
+/// The header of the digest posted now, with today's date in `zone`.
+pub(crate) fn digest_header(zone: Zone) -> String {
+    format!("Digest · {}", zone.now().format("%A, %d %b %Y"))
 }
 
 /// Everything queued since the last digest, as messages under `header`: corroborated
@@ -707,6 +708,7 @@ pub(crate) async fn prepare_digest(
 async fn post_digest(
     client: &Bot,
     db: &Db,
+    zone: Zone,
     slot: &Slot,
     min_score: i32,
     candidate_min_sources: usize,
@@ -717,7 +719,7 @@ async fn post_digest(
         min_score,
         candidate_min_sources,
         candidate_retention_hours,
-        &digest_header(),
+        &digest_header(zone),
     )
     .await
     {
