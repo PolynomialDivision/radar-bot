@@ -1020,7 +1020,7 @@ mod edit_in_a_room {
             .mount(&server)
             .await;
         assert_eq!(
-            edit_in_rooms(&[room], &ids(), "update", "update").await,
+            Radar::on(room).edit("nina:1", &ids(), "update").await,
             DwdEditResult::MissingOriginal
         );
         assert_eq!(sends(&server).await, 1);
@@ -1048,10 +1048,107 @@ mod edit_in_a_room {
             .mount(&server)
             .await;
         assert_eq!(
-            edit_in_rooms(&[room], &ids(), "update", "update").await,
+            Radar::on(room).edit("nina:1", &ids(), "update").await,
             DwdEditResult::Ok
         );
         assert_eq!(sends(&server).await, 2);
+    }
+
+    /// The bot's side of editing warnings in one room; a restart starts it anew.
+    struct Radar {
+        room: Room,
+    }
+
+    impl Radar {
+        fn on(room: Room) -> Self {
+            Self { room }
+        }
+
+        fn restarted(self) -> Self {
+            Self::on(self.room)
+        }
+
+        /// Edit the warning `id` (posted as `ids` names) to `text`.
+        async fn edit(&self, _id: &str, ids: &str, text: &str) -> DwdEditResult {
+            edit_in_rooms(std::slice::from_ref(&self.room), ids, text, text).await
+        }
+    }
+
+    /// The edits the server took (one per transaction ID, as a homeserver keeps them), as
+    /// (transaction ID, content), in order; and how many sends it was asked for.
+    async fn edits(server: &MockServer) -> (Vec<(String, serde_json::Value)>, usize) {
+        let mut taken: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut asked = 0;
+        for request in server.received_requests().await.unwrap_or_default() {
+            let path = request.url.path();
+            let Some(at) = path.find("/send/m.room.message/") else {
+                continue;
+            };
+            asked += 1;
+            let txn = path[at + "/send/m.room.message/".len()..].to_owned();
+            if taken.iter().all(|(t, _)| *t != txn) {
+                taken.push((txn, serde_json::from_slice(&request.body).unwrap()));
+            }
+        }
+        (taken, asked)
+    }
+
+    #[tokio::test]
+    async fn a_warning_is_edited_in_place_and_the_same_edit_again_is_no_new_one_also_after_a_restart(
+    ) {
+        let server = MockServer::start().await;
+        let room = room_on(&server).await;
+        // the same event for the same transaction ID, as a homeserver answers
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/send/m\.room\.message/"))
+            .respond_with(|request: &wiremock::Request| {
+                let txn = request.url.path().rsplit('/').next().unwrap().to_owned();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"event_id": format!("$edit-{txn}")}))
+            })
+            .mount(&server)
+            .await;
+        let radar = Radar::on(room);
+        assert_eq!(
+            radar.edit("nina:1", &ids(), "update 1").await,
+            DwdEditResult::Ok
+        );
+        assert_eq!(
+            radar.edit("nina:1", &ids(), "update 1").await,
+            DwdEditResult::Ok
+        );
+        let radar = radar.restarted();
+        assert_eq!(
+            radar.edit("nina:1", &ids(), "update 1").await,
+            DwdEditResult::Ok
+        );
+        assert_eq!(
+            radar.edit("nina:1", &ids(), "update 2").await,
+            DwdEditResult::Ok
+        );
+
+        let (taken, _) = edits(&server).await;
+        let shown: Vec<&str> = taken
+            .iter()
+            .map(|(_, c)| c["m.new_content"]["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            shown,
+            ["update 1", "update 2"],
+            "one edit per text, also after a restart"
+        );
+        for (txn, content) in &taken {
+            assert!(txn.starts_with("radar-edit-"), "{txn}");
+            assert_eq!(
+                content["m.relates_to"],
+                json!({"rel_type": "m.replace", "event_id": "$warning:example.org"})
+            );
+            assert_eq!(
+                content["m.new_content"]["formatted_body"],
+                content["m.new_content"]["body"]
+            );
+        }
+        assert_eq!(taken[1].1, super::edit_json("update 2", "update 2"));
     }
 }
 
