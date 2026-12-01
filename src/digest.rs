@@ -705,7 +705,7 @@ pub(crate) async fn prepare_digest(
 /// did not get through are requeued and the digest is tried again after
 /// [`RETRY_AFTER`]; each chunk's transaction IDs name the slot and its
 /// items, so rooms that already have it get no second copy.
-async fn post_digest(
+pub(crate) async fn post_digest(
     client: &Bot,
     db: &Db,
     zone: Zone,

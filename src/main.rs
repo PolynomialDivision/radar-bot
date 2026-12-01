@@ -24,6 +24,8 @@ mod sources;
 mod store;
 #[cfg(test)]
 mod testing;
+#[cfg(test)]
+mod vote_tests;
 mod weather;
 
 use crate::config::derive_warning_region_keywords;
