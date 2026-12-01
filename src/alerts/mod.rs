@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use mxbot_common::supervise::Alive;
+use mxbot_common::{clock::Zone, supervise::Alive};
 use tokio::time::sleep;
 use tracing::warn;
 
@@ -41,6 +41,8 @@ pub struct AlertConfig {
     pub poll_interval_secs: u64,
     /// USGS and GDACS, every [`QUAKE_EVERY`] rounds.
     pub quakes: bool,
+    /// The bot's zone: the times in the warnings.
+    pub zone: Zone,
 }
 
 /// USGS and GDACS are asked every this many rounds (30 minutes at the default 120 s).
@@ -72,7 +74,7 @@ pub async fn alert_loop(
             None => (None, None),
         };
         if let Some(ref ags) = nina_ags {
-            if let Err(e) = check_nina(&client, &http, &db, ags).await {
+            if let Err(e) = check_nina(&client, &http, &db, ags, config.zone).await {
                 warn!("NINA check failed: {e:#}");
                 failed.push(("NINA", format!("{e:#}")));
             }
@@ -89,6 +91,7 @@ pub async fn alert_loop(
                 ref_point,
                 &mut dwd_area_cache,
                 reconcile_active_messages,
+                config.zone,
             )
             .await
             {
@@ -99,13 +102,28 @@ pub async fn alert_loop(
             }
         }
         if quake_round(config.quakes, n) {
-            if let Err(e) = check_usgs(&client, &http, &db, ref_point, config.max_distance_km).await
+            if let Err(e) = check_usgs(
+                &client,
+                &http,
+                &db,
+                ref_point,
+                config.max_distance_km,
+                config.zone,
+            )
+            .await
             {
                 warn!("USGS check failed: {e:#}");
                 failed.push(("USGS", format!("{e:#}")));
             }
-            if let Err(e) =
-                check_gdacs(&client, &http, &db, ref_point, config.max_distance_km).await
+            if let Err(e) = check_gdacs(
+                &client,
+                &http,
+                &db,
+                ref_point,
+                config.max_distance_km,
+                config.zone,
+            )
+            .await
             {
                 warn!("GDACS check failed: {e:#}");
                 failed.push(("GDACS", format!("{e:#}")));

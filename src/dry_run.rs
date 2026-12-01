@@ -46,7 +46,7 @@ pub(crate) async fn run(config: Config, fixtures: Option<&Path>, db: Option<&Pat
 
     // the zone the bot plans in: TZ, else Europe/Berlin
     let zone = mxbot_common::clock::Zone::or_env(None)?;
-    let chunks = round(config, &http, &db, &digest_header(zone)).await?;
+    let chunks = round(config, &http, &db, &digest_header(zone), zone).await?;
     if chunks.is_empty() {
         println!("(no digest: nothing passed the filters)");
     }
@@ -64,7 +64,13 @@ pub(crate) async fn run(config: Config, fixtures: Option<&Path>, db: Option<&Pat
 }
 
 /// One poll round on `db` and the digest it leads to, every item decided now.
-async fn round(mut config: Config, http: &Http, db: &Db, header: &str) -> Result<Vec<DigestChunk>> {
+async fn round(
+    mut config: Config,
+    http: &Http,
+    db: &Db,
+    header: &str,
+    zone: mxbot_common::clock::Zone,
+) -> Result<Vec<DigestChunk>> {
     let home = match profile::HomeConfig::of(&config.filter) {
         Some(home) => Some(
             profile::home_profile_once(db, http, &home)
@@ -75,7 +81,7 @@ async fn round(mut config: Config, http: &Http, db: &Db, header: &str) -> Result
     };
     let ref_point = apply_profile(home.as_ref(), &mut config.filter);
     let bluesky = bluesky_context(&config);
-    let ctx = PollCtx::new(http.clone(), config.filter.clone(), ref_point);
+    let ctx = PollCtx::new(http.clone(), config.filter.clone(), ref_point, zone);
     poll_once(&ctx, db, &config.sources, bluesky.as_ref(), true).await;
     prepare_digest(
         db,
@@ -110,7 +116,15 @@ mod tests {
         let (http, recorded) = crate::testing::fixture_http();
         let (db, _dir) = crate::testing::test_db();
 
-        let chunks = round(config, &http, &db, "Dry run").await.unwrap();
+        let chunks = round(
+            config,
+            &http,
+            &db,
+            "Dry run",
+            mxbot_common::clock::Zone::DEFAULT,
+        )
+        .await
+        .unwrap();
 
         let digest: String = chunks.iter().map(|c| c.plain.as_str()).collect();
         // The police report and the broadcaster's article are one story (which headline leads

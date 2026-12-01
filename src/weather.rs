@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Timelike};
 use mxbot_common::{
-    clock::Zone,
+    clock::{Tz, Zone},
     config::TimeOfDay,
     schedule::{self, Delivery, Job, Outcome, Rule, Slot},
     supervise::Alive,
@@ -47,11 +47,12 @@ pub async fn weather_loop(
     provider: WeatherProvider,
     alive: Alive,
 ) {
+    let zone = job.zone();
     schedule::run(job, db, alive, move |slot: Slot| {
         let client = client.clone();
         let http = http.clone();
         let provider = provider.clone();
-        async move { post_forecast(&client, &http, ref_point, &provider, &slot).await }
+        async move { post_forecast(&client, &http, ref_point, &provider, zone, &slot).await }
     })
     .await
 }
@@ -64,15 +65,16 @@ async fn post_forecast(
     http: &Http,
     ref_point: (f64, f64),
     provider: &WeatherProvider,
+    zone: Zone,
     slot: &Slot,
 ) -> Outcome {
-    let now = Local::now();
+    let now = zone.now();
     if periods_ahead(now).next().is_none() {
         // Late in the evening: nothing of the day is left to forecast.
         return Outcome::Skipped;
     }
     let rows = match provider {
-        WeatherProvider::Brightsky => fetch_brightsky(http, ref_point)
+        WeatherProvider::Brightsky => fetch_brightsky(http, ref_point, zone)
             .await
             .map(|json| brightsky_rows(&json, now)),
         WeatherProvider::Openmeteo => fetch_openmeteo(http, ref_point)
@@ -130,20 +132,24 @@ impl Row {
 }
 
 /// The periods still ahead at `now` (the current hour counts), in order.
-fn periods_ahead(now: DateTime<Local>) -> impl Iterator<Item = u32> {
+fn periods_ahead(now: DateTime<Tz>) -> impl Iterator<Item = u32> {
     PERIOD_HOURS.into_iter().filter(move |h| *h >= now.hour())
 }
 
 // ── BrightSky (DWD) ───────────────────────────────────────────────────────────
 
-async fn fetch_brightsky(http: &Http, (lat, lon): (f64, f64)) -> Result<serde_json::Value> {
-    let date = Local::now().format("%Y-%m-%d").to_string();
+async fn fetch_brightsky(
+    http: &Http,
+    (lat, lon): (f64, f64),
+    zone: Zone,
+) -> Result<serde_json::Value> {
+    let date = zone.now().format("%Y-%m-%d").to_string();
     let url = format!("https://api.brightsky.dev/weather?lat={lat}&lon={lon}&date={date}");
     fetch_json(http, &url).await
 }
 
 /// Rows from a BrightSky answer (hourly entries with UTC timestamps).
-fn brightsky_rows(json: &serde_json::Value, now: DateTime<Local>) -> Vec<Row> {
+fn brightsky_rows(json: &serde_json::Value, now: DateTime<Tz>) -> Vec<Row> {
     let Some(entries) = json["weather"].as_array() else {
         return Vec::new();
     };
@@ -154,7 +160,7 @@ fn brightsky_rows(json: &serde_json::Value, now: DateTime<Local>) -> Vec<Row> {
                     .as_str()
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                     .is_some_and(|dt| {
-                        let local = dt.with_timezone(&Local);
+                        let local = dt.with_timezone(&now.timezone());
                         local.date_naive() == now.date_naive() && local.hour() == local_h
                     })
             })?;
@@ -200,7 +206,7 @@ async fn fetch_openmeteo(http: &Http, (lat, lon): (f64, f64)) -> Result<serde_js
 }
 
 /// Rows from an Open-Meteo answer (hourly arrays from local midnight).
-fn openmeteo_rows(json: &serde_json::Value, now: DateTime<Local>) -> Vec<Row> {
+fn openmeteo_rows(json: &serde_json::Value, now: DateTime<Tz>) -> Vec<Row> {
     let h = &json["hourly"];
     periods_ahead(now)
         .filter_map(|hour| {
@@ -269,7 +275,7 @@ fn period_label(local_hour: u32) -> &'static str {
 }
 
 /// The forecast message; `None` when no period is left to show.
-fn format_message(rows: &[Row], now: DateTime<Local>) -> Option<(String, String)> {
+fn format_message(rows: &[Row], now: DateTime<Tz>) -> Option<(String, String)> {
     if rows.is_empty() {
         return None;
     }
@@ -378,9 +384,12 @@ mod tests {
         assert!(!ran);
     }
 
-    fn at(hour: u32) -> DateTime<Local> {
+    fn at(hour: u32) -> DateTime<Tz> {
         use chrono::TimeZone;
-        Local.with_ymd_and_hms(2026, 11, 20, hour, 0, 0).unwrap()
+        Zone::DEFAULT
+            .tz()
+            .with_ymd_and_hms(2026, 11, 20, hour, 0, 0)
+            .unwrap()
     }
 
     fn brightsky_entry(hour: u32, precip: serde_json::Value) -> serde_json::Value {
@@ -394,8 +403,10 @@ mod tests {
     }
 
     /// `utc` as the forecast's clock reads it.
-    fn clock(utc: &str) -> DateTime<Local> {
-        utc.parse::<DateTime<Utc>>().unwrap().with_timezone(&Local)
+    fn clock(utc: &str) -> DateTime<Tz> {
+        utc.parse::<DateTime<Utc>>()
+            .unwrap()
+            .with_timezone(&Zone::DEFAULT.tz())
     }
 
     /// The forecast's hours and date are Berlin's: at 13:10 UTC (14:10 in Berlin) midday is
@@ -417,6 +428,17 @@ mod tests {
         );
         let (plain, _) = format_message(&rows, clock("2026-11-20T23:30:00Z")).unwrap();
         assert_eq!(plain.lines().next(), Some("🌦️ Weather · Saturday, 21 Nov"));
+    }
+
+    /// The forecast's hours follow the bot's zone: 13:10 UTC is 08:10 in New York.
+    #[test]
+    fn the_forecast_follows_the_bots_zone() {
+        let new_york = Zone("America/New_York".parse().unwrap());
+        let now = "2026-11-20T13:10:00Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .with_timezone(&new_york.tz());
+        assert_eq!(periods_ahead(now).collect::<Vec<_>>(), [13, 18, 22]);
     }
 
     #[test]
@@ -472,13 +494,19 @@ mod tests {
             )))
         };
 
-        assert!(fetch_brightsky(&http(200, "{\"weather\": []}"), point)
-            .await
-            .is_ok());
-        assert!(fetch_brightsky(&http(503, "{\"weather\": []}"), point)
+        assert!(
+            fetch_brightsky(&http(200, "{\"weather\": []}"), point, Zone::DEFAULT)
+                .await
+                .is_ok()
+        );
+        assert!(
+            fetch_brightsky(&http(503, "{\"weather\": []}"), point, Zone::DEFAULT)
+                .await
+                .is_err()
+        );
+        assert!(fetch_brightsky(&http(200, "<html>"), point, Zone::DEFAULT)
             .await
             .is_err());
-        assert!(fetch_brightsky(&http(200, "<html>"), point).await.is_err());
         assert!(fetch_openmeteo(&Http::offline(), point).await.is_err());
     }
 }

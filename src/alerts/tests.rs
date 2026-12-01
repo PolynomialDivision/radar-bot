@@ -386,7 +386,7 @@ fn dwd_description_is_structured_and_concise() {
         "instruction": "Hitzebelastung kann für den menschlichen Körper gefährlich werden. Vermeiden Sie nach Möglichkeit die Hitze, trinken Sie ausreichend Wasser und halten Sie die Innenräume kühl."
     });
 
-    let desc = format_dwd_description_with_continuations("Berlin", &warning, &[]);
+    let desc = format_dwd_description_with_continuations("Berlin", &warning, &[], Zone::DEFAULT);
 
     assert!(desc.contains("📍 Berlin"));
     assert!(desc.contains("🕒"));
@@ -414,7 +414,7 @@ fn dwd_heat_levels_are_not_labeled_as_unwetter() {
         "description": "Am Samstag wird eine starke Wärmebelastung erwartet.",
         "instruction": "Hitzebelastung kann gefährlich werden."
     });
-    let desc = format_dwd_description_with_continuations("Berlin", &warning, &[]);
+    let desc = format_dwd_description_with_continuations("Berlin", &warning, &[], Zone::DEFAULT);
 
     assert!(desc.contains("🟠 Starke Hitzewarnung"));
     assert!(!desc.contains("Unwetter"));
@@ -482,13 +482,17 @@ fn dwd_secondary_note_distinguishes_overlap_and_followup() {
         "end": 1782061200000i64
     });
 
-    assert!(format_dwd_secondary_warning(&primary, &before).is_none());
-    assert!(format_dwd_secondary_warning(&primary, &overlapping)
-        .unwrap()
-        .contains("(danach:"));
-    assert!(format_dwd_secondary_warning(&primary, &followup)
-        .unwrap()
-        .contains("(danach:"));
+    assert!(format_dwd_secondary_warning(&primary, &before, Zone::DEFAULT).is_none());
+    assert!(
+        format_dwd_secondary_warning(&primary, &overlapping, Zone::DEFAULT)
+            .unwrap()
+            .contains("(danach:")
+    );
+    assert!(
+        format_dwd_secondary_warning(&primary, &followup, Zone::DEFAULT)
+            .unwrap()
+            .contains("(danach:")
+    );
 }
 
 #[test]
@@ -512,8 +516,8 @@ fn dwd_secondary_note_hides_superseded_thunderstorm_warnings() {
         "end": 1782039600000i64
     });
 
-    assert!(format_dwd_secondary_warning(&primary, &covered).is_none());
-    let note = format_dwd_secondary_warning(&primary, &continues_after).unwrap();
+    assert!(format_dwd_secondary_warning(&primary, &covered, Zone::DEFAULT).is_none());
+    let note = format_dwd_secondary_warning(&primary, &continues_after, Zone::DEFAULT).unwrap();
     assert!(note.starts_with("(danach:"));
     assert!(note.contains("🟠 Starke Gewitterwarnung"));
 }
@@ -654,7 +658,7 @@ fn dwd_allclear_edit_appends_below_hr() {
     let orig_html =
             "<b>🚨 Amtliche WARNUNG vor HITZE</b><br>📍 Berlin<br><em>Source: DWD Weather Warnings</em>";
 
-    let (plain, html) = append_allclear_to_warning(orig_plain, orig_html);
+    let (plain, html) = append_allclear_to_warning(orig_plain, orig_html, Zone::DEFAULT);
 
     // Original content preserved
     assert!(plain.starts_with(orig_plain));
@@ -680,6 +684,7 @@ fn dwd_level_change_footer_is_separated_and_mentions_new_event() {
         3,
         4,
         "SCHWERES GEWITTER mit HEFTIGEM STARKREGEN und HAGEL",
+        Zone::DEFAULT,
     );
 
     assert!(plain.contains("\n\n---\n⬆️ Warnung aktualisiert"));
@@ -765,7 +770,7 @@ fn the_warning_fixtures_parse_as_today() {
     assert!(!is_nina_dwd_weather_warning(ids[0]));
     assert!(is_nina_dwd_weather_warning(ids[1]));
     assert_eq!(nina_active_key(ids[0]), "mow.DE-XX-EX-W001-20261120");
-    let description = format_nina_description(&nina[0]["payload"]["data"]);
+    let description = format_nina_description(&nina[0]["payload"]["data"], Zone::DEFAULT);
     assert!(
         description.contains("📍 Yourcity, YourDistrict"),
         "{description}"
@@ -847,9 +852,19 @@ async fn a_warning_that_rises_in_level_is_posted_again_and_a_lower_one_only_edit
         (2, "STURMBÖEN"),
     ] {
         let (http, _) = round(dwd_file(level, event, start, end));
-        check_dwd_weather_warnings(&rooms, &http, &db, &regions, lead, None, &mut cache, false)
-            .await
-            .unwrap();
+        check_dwd_weather_warnings(
+            &rooms,
+            &http,
+            &db,
+            &regions,
+            lead,
+            None,
+            &mut cache,
+            false,
+            Zone::DEFAULT,
+        )
+        .await
+        .unwrap();
         let posts = rooms.posts.lock().unwrap().len();
         let edits = rooms.edits.lock().unwrap().len();
         match (level, posts, edits) {
@@ -887,6 +902,7 @@ fn a_nina_update_escalates_only_when_the_severity_rose() {
         &json!({"severity": "Extreme", "effective": "2026-11-27T14:00:00+01:00"}),
         "Großbrand",
         0,
+        Zone::DEFAULT,
     );
     assert!(
         plain.starts_with("⬆️ 🔴 Extreme Gefahr: Großbrand"),
@@ -914,6 +930,7 @@ async fn without_a_home_profile_the_dwd_file_is_still_asked_for() {
         max_distance_km: None,
         poll_interval_secs: 3600,
         quakes: false,
+        zone: Zone::DEFAULT,
     };
     let alive = mxbot_common::supervise::report("radar alerts, no profile under test");
 
@@ -1239,21 +1256,29 @@ fn berlin_now_around(call: impl FnOnce() -> String) -> (String, String, String) 
 #[test]
 fn the_times_in_warnings_are_in_berlin() {
     assert_eq!(
-        format_rfc3339_validity(Some("2026-11-20T23:30:00Z"), Some("2026-11-21T01:00:00Z"))
-            .as_deref(),
+        format_rfc3339_validity(
+            Some("2026-11-20T23:30:00Z"),
+            Some("2026-11-21T01:00:00Z"),
+            Zone::DEFAULT
+        )
+        .as_deref(),
         Some("Sat, 21 Nov 00:30-02:00")
     );
     assert_eq!(
-        format_rfc3339_validity(Some("2026-11-20T23:30:00Z"), Some("2026-11-22T09:15:00Z"))
-            .as_deref(),
+        format_rfc3339_validity(
+            Some("2026-11-20T23:30:00Z"),
+            Some("2026-11-22T09:15:00Z"),
+            Zone::DEFAULT
+        )
+        .as_deref(),
         Some("Sat, 21 Nov 00:30 - Sun, 22 Nov 10:15")
     );
     assert_eq!(
-        format_rfc3339_validity(Some("2026-07-01T10:00:00Z"), None).as_deref(),
+        format_rfc3339_validity(Some("2026-07-01T10:00:00Z"), None, Zone::DEFAULT).as_deref(),
         Some("from Wed, 01 Jul 12:00")
     );
     assert_eq!(
-        format_rfc3339_validity(None, Some("2026-07-01T10:00:00Z")).as_deref(),
+        format_rfc3339_validity(None, Some("2026-07-01T10:00:00Z"), Zone::DEFAULT).as_deref(),
         Some("until Wed, 01 Jul 12:00")
     );
     let storm = json!({
@@ -1263,14 +1288,15 @@ fn the_times_in_warnings_are_in_berlin() {
         "end": ms("2026-11-21T01:00:00Z"),
     });
     assert_eq!(
-        format_dwd_validity(&storm).as_deref(),
+        format_dwd_validity(&storm, Zone::DEFAULT).as_deref(),
         Some("Sat, 21 Nov 00:30-02:00")
     );
     assert!(
-        format_dwd_description_with_continuations("Berlin", &storm, &[])
+        format_dwd_description_with_continuations("Berlin", &storm, &[], Zone::DEFAULT)
             .contains("🕒 Sat, 21 Nov 00:30-02:00"),
     );
-    let (plain, _) = format_dwd_escalation(&storm, ms("2026-11-20T23:30:00Z") / 1000);
+    let (plain, _) =
+        format_dwd_escalation(&storm, ms("2026-11-20T23:30:00Z") / 1000, Zone::DEFAULT);
     assert_eq!(
         plain.lines().skip(1).collect::<Vec<_>>(),
         [
@@ -1283,6 +1309,7 @@ fn the_times_in_warnings_are_in_berlin() {
                 "expires": "2026-11-22T09:15:00Z"}),
         "Großbrand",
         ms("2026-07-01T10:00:00Z") / 1000,
+        Zone::DEFAULT,
     );
     assert_eq!(
         plain.lines().skip(1).collect::<Vec<_>>(),
@@ -1292,7 +1319,8 @@ fn the_times_in_warnings_are_in_berlin() {
         ]
     );
     assert!(format_nina_description(
-        &json!({"effective": "2026-11-20T23:30:00Z", "expires": "2026-11-21T01:00:00Z"})
+        &json!({"effective": "2026-11-20T23:30:00Z", "expires": "2026-11-21T01:00:00Z"}),
+        Zone::DEFAULT
     )
     .contains("🕒 Sat, 21 Nov 00:30-02:00"));
     // a follow-up warning ending on another day than today: weekday and time
@@ -1301,12 +1329,12 @@ fn the_times_in_warnings_are_in_berlin() {
     let followup = json!({"event": "STARKE HITZE", "level": 50,
                           "start": 1781974800000i64, "end": 1782061200000i64});
     assert_eq!(
-        format_dwd_secondary_warning(&primary, &followup).as_deref(),
+        format_dwd_secondary_warning(&primary, &followup, Zone::DEFAULT).as_deref(),
         Some("(danach: 🟠 Starke Hitzewarnung bis Sun 19:00)")
     );
     let quake = json!({"properties": {"time": ms("2026-11-20T23:30:00Z")}});
     assert_eq!(
-        super::quakes::format_usgs_description(&quake),
+        super::quakes::format_usgs_description(&quake, Zone::DEFAULT),
         "🕒 Sat, 21 Nov 00:30"
     );
     let disaster = crate::FeedItem {
@@ -1314,7 +1342,7 @@ fn the_times_in_warnings_are_in_berlin() {
         ..Default::default()
     };
     assert_eq!(
-        super::quakes::format_gdacs_description(&disaster, None),
+        super::quakes::format_gdacs_description(&disaster, None, Zone::DEFAULT),
         "🕒 Wed, 01 Jul 12:00"
     );
 }
@@ -1323,7 +1351,7 @@ fn the_times_in_warnings_are_in_berlin() {
 #[test]
 fn an_all_clear_and_a_level_change_note_the_time_in_berlin() {
     let (before, plain, after) =
-        berlin_now_around(|| append_allclear_to_warning("Warnung", "Warnung").0);
+        berlin_now_around(|| append_allclear_to_warning("Warnung", "Warnung", Zone::DEFAULT).0);
     assert!(
         plain
             == format!("Warnung\n\n---\n✅ Entwarnung ({before}): Diese Warnung gilt nicht mehr.")
@@ -1331,10 +1359,30 @@ fn an_all_clear_and_a_level_change_note_the_time_in_berlin() {
         "{plain}"
     );
     let (before, plain, after) = berlin_now_around(|| {
-        append_level_change_to_warning("Warnung", "Warnung", 2, 3, "UNWETTER").0
+        append_level_change_to_warning("Warnung", "Warnung", 2, 3, "UNWETTER", Zone::DEFAULT).0
     });
     assert!(
         plain.ends_with(&format!("({before}).")) || plain.ends_with(&format!("({after}).")),
         "{plain}"
+    );
+}
+
+/// The bot's zone is the one in the texts, not the machine's: New York's here.
+#[test]
+fn the_times_in_warnings_follow_the_bots_zone() {
+    let new_york = Zone("America/New_York".parse().unwrap());
+    assert_eq!(
+        format_rfc3339_validity(
+            Some("2026-11-20T23:30:00Z"),
+            Some("2026-11-21T01:00:00Z"),
+            new_york
+        )
+        .as_deref(),
+        Some("Fri, 20 Nov 18:30-20:00")
+    );
+    let quake = json!({"properties": {"time": ms("2026-11-20T23:30:00Z")}});
+    assert_eq!(
+        super::quakes::format_usgs_description(&quake, new_york),
+        "🕒 Fri, 20 Nov 18:30"
     );
 }

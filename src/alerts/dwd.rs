@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use mxbot_common::clock::Zone;
 use tracing::{info, warn};
 
 use super::post::{
@@ -44,6 +45,7 @@ pub(super) async fn check_dwd_weather_warnings(
     ref_point: Option<(f64, f64)>,
     area_cache: &mut HashMap<String, bool>,
     reconcile_active_messages: bool,
+    zone: Zone,
 ) -> Result<()> {
     let json = fetch_dwd_warnings(http).await?;
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -193,7 +195,7 @@ pub(super) async fn check_dwd_weather_warnings(
         secondary.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then(b.level.cmp(&a.level)));
         let cont_notes: Vec<String> = secondary
             .iter()
-            .filter_map(|vw| format_dwd_secondary_warning(&primary.w, &vw.w))
+            .filter_map(|vw| format_dwd_secondary_warning(&primary.w, &vw.w, zone))
             .collect();
 
         if let Some(active) = active_map.get(&primary_id) {
@@ -205,6 +207,7 @@ pub(super) async fn check_dwd_weather_warnings(
                             region,
                             &primary.w,
                             &cont_notes,
+                            zone,
                         );
                         let (p, h) = format_alert(
                             "DWD Weather Warnings",
@@ -270,8 +273,12 @@ pub(super) async fn check_dwd_weather_warnings(
                 }
             } else if reconcile_active_messages {
                 if let Some(ids_json) = active.event_ids_json.as_deref() {
-                    let desc =
-                        format_dwd_description_with_continuations(region, &primary.w, &cont_notes);
+                    let desc = format_dwd_description_with_continuations(
+                        region,
+                        &primary.w,
+                        &cont_notes,
+                        zone,
+                    );
                     let (new_plain, new_html) = format_alert(
                         "DWD Weather Warnings",
                         &primary.headline,
@@ -356,7 +363,8 @@ pub(super) async fn check_dwd_weather_warnings(
 
         if let Some((old_id, old_warning)) = old_same_event {
             let old_level = parse_stable_key(old_id).map(|(_, _, _, l)| l).unwrap_or(0);
-            let desc = format_dwd_description_with_continuations(region, &primary.w, &cont_notes);
+            let desc =
+                format_dwd_description_with_continuations(region, &primary.w, &cont_notes, zone);
             let (new_plain, new_html) = format_alert(
                 "DWD Weather Warnings",
                 &primary.headline,
@@ -380,7 +388,7 @@ pub(super) async fn check_dwd_weather_warnings(
                         .await?;
                         let key = dwd_escalation_key(&occurrence.key, primary.level);
                         let (up_plain, up_html) =
-                            format_dwd_escalation(&primary.w, old_warning.seen_at);
+                            format_dwd_escalation(&primary.w, old_warning.seen_at, zone);
                         let reply_to: HashMap<String, String> =
                             serde_json::from_str(ids_json).unwrap_or_default();
                         let (all_ok, _) = client.post(&key, &up_plain, &up_html, &reply_to).await;
@@ -412,6 +420,7 @@ pub(super) async fn check_dwd_weather_warnings(
                                 .get("event")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(event_key),
+                            zone,
                         )
                     };
                     match edit_alert_message_in_rooms(
@@ -534,7 +543,8 @@ pub(super) async fn check_dwd_weather_warnings(
             }
         } else {
             // Genuinely new warning. No prior message for this event type.
-            let desc = format_dwd_description_with_continuations(region, &primary.w, &cont_notes);
+            let desc =
+                format_dwd_description_with_continuations(region, &primary.w, &cont_notes, zone);
             let (plain, html) = format_alert(
                 "DWD Weather Warnings",
                 &primary.headline,
@@ -597,7 +607,7 @@ pub(super) async fn check_dwd_weather_warnings(
             prev.original_html.as_deref(),
         ) {
             (Some(ids_json), Some(orig_plain), Some(orig_html)) => {
-                let (new_plain, new_html) = append_allclear_to_warning(orig_plain, orig_html);
+                let (new_plain, new_html) = append_allclear_to_warning(orig_plain, orig_html, zone);
                 edit_alert_message_in_rooms(client, id, ids_json, &new_plain, &new_html).await
             }
             _ => {
@@ -868,6 +878,7 @@ pub(super) fn format_dwd_description_with_continuations(
     region: &str,
     w: &serde_json::Value,
     continuations: &[String],
+    zone: Zone,
 ) -> String {
     let level = w["level"].as_i64().unwrap_or(0);
     let description = w["description"].as_str().unwrap_or("").trim();
@@ -881,7 +892,7 @@ pub(super) fn format_dwd_description_with_continuations(
         ),
         format!("📍 {region}"),
     ];
-    if let Some(valid) = format_dwd_validity(w) {
+    if let Some(valid) = format_dwd_validity(w, zone) {
         parts.push(format!("🕒 {valid}"));
     }
     if let Some(details) = concise_sentences(description, 2) {
@@ -903,6 +914,7 @@ pub(super) fn format_dwd_description_with_continuations(
 pub(super) fn format_dwd_secondary_warning(
     primary: &serde_json::Value,
     w: &serde_json::Value,
+    zone: Zone,
 ) -> Option<String> {
     let level = w["level"].as_i64().unwrap_or(0);
     let emoji = dwd_level_emoji(level);
@@ -927,8 +939,8 @@ pub(super) fn format_dwd_secondary_warning(
         .as_i64()
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|dt| {
-            let local = dt.with_timezone(&chrono::Local);
-            let today = chrono::Local::now().date_naive();
+            let local = dt.with_timezone(&zone.tz());
+            let today = zone.today();
             if local.date_naive() == today {
                 local.format("%H:%M").to_string()
             } else {
@@ -1021,11 +1033,11 @@ pub(super) fn parse_stable_key(id: &str) -> Option<(&str, &str, &str, i64)> {
     Some((bucket, region, event, level))
 }
 
-pub(super) fn format_dwd_validity(w: &serde_json::Value) -> Option<String> {
+pub(super) fn format_dwd_validity(w: &serde_json::Value, zone: Zone) -> Option<String> {
     let start = w["start"].as_i64()?;
     let end = w["end"].as_i64()?;
-    let start = chrono::DateTime::from_timestamp_millis(start)?.with_timezone(&chrono::Local);
-    let end = chrono::DateTime::from_timestamp_millis(end)?.with_timezone(&chrono::Local);
+    let start = chrono::DateTime::from_timestamp_millis(start)?.with_timezone(&zone.tz());
+    let end = chrono::DateTime::from_timestamp_millis(end)?.with_timezone(&zone.tz());
 
     if start.date_naive() == end.date_naive() {
         Some(format!(
@@ -1122,7 +1134,11 @@ pub(super) fn dwd_escalation_key(occurrence_key: &str, level: i64) -> String {
 
 /// The short message for a warning that rose to the level of `w`; `original_at` is when the
 /// original was posted (seconds).
-pub(super) fn format_dwd_escalation(w: &serde_json::Value, original_at: i64) -> (String, String) {
+pub(super) fn format_dwd_escalation(
+    w: &serde_json::Value,
+    original_at: i64,
+    zone: Zone,
+) -> (String, String) {
     let level = w["level"].as_i64().unwrap_or(0);
     let event = w["event"]
         .as_str()
@@ -1131,9 +1147,9 @@ pub(super) fn format_dwd_escalation(w: &serde_json::Value, original_at: i64) -> 
         .trim();
     let emoji = dwd_level_emoji(level);
     let label = dwd_level_label_for_warning(w);
-    let validity = format_dwd_validity(w).unwrap_or_default();
+    let validity = format_dwd_validity(w, zone).unwrap_or_default();
     let original = chrono::DateTime::from_timestamp(original_at, 0)
-        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .map(|t| t.with_timezone(&zone.tz()).format("%H:%M").to_string())
         .unwrap_or_default();
     let lines = [
         format!("⬆️ {emoji} {label}: {event}"),
@@ -1155,8 +1171,9 @@ pub(super) fn append_level_change_to_warning(
     old_level: i64,
     new_level: i64,
     event: &str,
+    zone: Zone,
 ) -> (String, String) {
-    let time = chrono::Local::now().format("%H:%M").to_string();
+    let time = zone.now().format("%H:%M").to_string();
     let emoji = dwd_level_emoji(new_level);
     let label = dwd_level_label_for_event(event, new_level);
     let event = event.trim();

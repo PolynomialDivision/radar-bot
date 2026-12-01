@@ -1,6 +1,7 @@
 //! USGS significant earthquakes and GDACS disasters near the reference point.
 
 use anyhow::{Context, Result};
+use mxbot_common::clock::Zone;
 use tracing::{info, warn};
 
 use super::fetch_api;
@@ -8,7 +9,7 @@ use super::post::{concise_sentences, format_alert, post_alert_to_rooms, AlertRoo
 use crate::fetch::Http;
 use crate::store::Db;
 
-pub(super) fn format_usgs_description(f: &serde_json::Value) -> String {
+pub(super) fn format_usgs_description(f: &serde_json::Value, zone: Zone) -> String {
     let props = &f["properties"];
     let mut lines = Vec::new();
 
@@ -18,7 +19,7 @@ pub(super) fn format_usgs_description(f: &serde_json::Value) -> String {
 
     if let Some(time_ms) = props["time"].as_i64() {
         if let Some(dt) = chrono::DateTime::from_timestamp_millis(time_ms) {
-            let local = dt.with_timezone(&chrono::Local);
+            let local = dt.with_timezone(&zone.tz());
             lines.push(format!("🕒 {}", local.format("%a, %d %b %H:%M")));
         }
     }
@@ -40,6 +41,7 @@ pub(super) fn format_usgs_description(f: &serde_json::Value) -> String {
 pub(super) fn format_gdacs_description(
     item: &crate::FeedItem,
     coords: Option<(f64, f64)>,
+    zone: Zone,
 ) -> String {
     let mut lines = Vec::new();
 
@@ -48,7 +50,7 @@ pub(super) fn format_gdacs_description(
     }
     if let Some(ts) = item.published_at {
         if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
-            let local = dt.with_timezone(&chrono::Local);
+            let local = dt.with_timezone(&zone.tz());
             lines.push(format!("🕒 {}", local.format("%a, %d %b %H:%M")));
         }
     }
@@ -80,6 +82,7 @@ pub(super) async fn check_usgs(
     db: &Db,
     ref_point: Option<(f64, f64)>,
     max_distance_km: Option<f64>,
+    zone: Zone,
 ) -> Result<()> {
     let json = fetch_usgs(http).await?;
     let empty = vec![];
@@ -120,7 +123,7 @@ pub(super) async fn check_usgs(
         let title = props["title"].as_str().unwrap_or("Earthquake");
         let url = props["url"].as_str();
 
-        let desc = format_usgs_description(f);
+        let desc = format_usgs_description(f, zone);
 
         let (plain, html) = format_alert("USGS Earthquakes", title, &desc, url);
         // Retried with the same transaction IDs: rooms that got it get no second copy.
@@ -142,6 +145,7 @@ pub(super) async fn check_gdacs(
     db: &Db,
     ref_point: Option<(f64, f64)>,
     max_distance_km: Option<f64>,
+    zone: Zone,
 ) -> Result<()> {
     let items = fetch_gdacs(http).await?;
     let cutoff = chrono::Utc::now().timestamp() - 48 * 3600;
@@ -170,7 +174,7 @@ pub(super) async fn check_gdacs(
             continue;
         }
 
-        let desc = format_gdacs_description(&item, item.coords);
+        let desc = format_gdacs_description(&item, item.coords, zone);
         let (plain, html) = format_alert("GDACS", &item.title, &desc, item.link.as_deref());
         // Retried with the same transaction IDs: rooms that got it get no second copy.
         let key = format!("gdacs:{}", item.guid);

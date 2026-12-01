@@ -81,7 +81,12 @@ fn broken_and_hostile_input_returns_quickly() {
     let parsers: [(&str, Parser); 2] = [
         ("read_page", |input| {
             let html = crate::fetch::decode(input, Some("text/html"));
-            let _ = read_page("https://example.com/a", &html, "Titel");
+            let _ = read_page(
+                "https://example.com/a",
+                &html,
+                "Titel",
+                mxbot_common::clock::Zone::DEFAULT,
+            );
         }),
         ("parse_feed_entries", |input| {
             let _ = parse_feed_entries(input, Some("application/rss+xml"), "Test");

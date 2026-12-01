@@ -187,7 +187,12 @@ async fn rings_today() -> Vec<(Entry, Result_)> {
     let mut out = Vec::new();
     for entry in corpus() {
         let item = item(&entry);
-        let mut ctx = PollCtx::new(Http::offline(), (*filter).clone(), Some(geo.reference));
+        let mut ctx = PollCtx::new(
+            Http::offline(),
+            (*filter).clone(),
+            Some(geo.reference),
+            mxbot_common::clock::Zone::DEFAULT,
+        );
         ctx.geocoder.cache = geocode_cache(&item, &geo);
         let source = source(&entry);
         let outcome = process_item(ctx, source.clone(), item, true).await;

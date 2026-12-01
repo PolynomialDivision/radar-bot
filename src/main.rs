@@ -601,6 +601,7 @@ impl Loops {
                 max_distance_km: emergency.max_distance_km,
                 poll_interval_secs: emergency.poll_interval_secs,
                 quakes: emergency.quakes,
+                zone,
             };
             let rooms = alerts::Rooms::new(bot.clone());
             supervise_ticking("radar alerts", within, |alive| {
@@ -698,7 +699,7 @@ impl Measured {
         // request per second), so allow ten per round.
         let minutes = schedule.poll_interval_minutes;
         let within_poll = Duration::from_secs(3 * (minutes + 10) * 60);
-        let ctx = PollCtx::new(http.clone(), filter, ref_point);
+        let ctx = PollCtx::new(http.clone(), filter, ref_point, zone);
         let (admins, mut notices) = tokio::sync::mpsc::unbounded_channel::<String>();
         {
             let bot = bot.clone();

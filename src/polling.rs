@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mxbot_common::supervise::Alive;
+use mxbot_common::{clock::Zone, supervise::Alive};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -44,18 +44,26 @@ pub(crate) struct PollCtx {
     pub(crate) filter: Arc<FilterConfig>,
     pub(crate) ref_point: Option<(f64, f64)>,
     pub(crate) geocoder: Geocoder,
+    /// The bot's zone: a page date without one, the dates in notices.
+    pub(crate) zone: Zone,
 }
 
 impl PollCtx {
     /// Street lookups are anchored to `filter.geocode_city`; their cache lives as long as the
     /// context.
-    pub(crate) fn new(http: Http, filter: FilterConfig, ref_point: Option<(f64, f64)>) -> Self {
+    pub(crate) fn new(
+        http: Http,
+        filter: FilterConfig,
+        ref_point: Option<(f64, f64)>,
+        zone: Zone,
+    ) -> Self {
         let geocoder = Geocoder::new(http.clone(), filter.geocode_city.as_deref().unwrap_or(""));
         PollCtx {
             http,
             filter: Arc::new(filter),
             ref_point,
             geocoder,
+            zone,
         }
     }
 }
@@ -72,6 +80,7 @@ pub(crate) async fn process_item(
         filter,
         ref_point,
         geocoder,
+        zone,
     } = ctx;
     let source_name = source.name.clone();
     item.deliver_always = !source.filter;
@@ -83,7 +92,7 @@ pub(crate) async fn process_item(
     if needs_article && item.article_text.is_none() && !item.paywalled {
         if let Some(ref url) = item.link {
             tracing::debug!("fetching article [{}] {:?}", source_name, item.title);
-            match fetch_article(&http, url, &item.title).await {
+            match fetch_article(&http, url, &item.title, zone).await {
                 Page::Article(article) => {
                     item.article_text = Some(article.text);
                     // An old article resurfacing in a feed (or a Google News
@@ -730,6 +739,7 @@ pub(crate) fn source_notice(
     now: SourceState,
     health: &store::SourceHealth,
     newest_entry_at: Option<i64>,
+    zone: Zone,
 ) -> Option<String> {
     let name = &source.name;
     match now {
@@ -742,11 +752,7 @@ pub(crate) fn source_notice(
         SourceState::Stale => {
             let since = newest_entry_at
                 .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-                .map(|t| {
-                    t.with_timezone(&chrono::Local)
-                        .format("%d.%m.%Y")
-                        .to_string()
-                })
+                .map(|t| t.with_timezone(&zone.tz()).format("%d.%m.%Y").to_string())
                 .unwrap_or_default();
             Some(format!(
                 "🕸️ Quelle „{name}“ ist veraltet: der neueste Eintrag ist vom {since}"
@@ -800,7 +806,12 @@ pub(crate) async fn source_reports(
 
 /// After a round: the notices for the admins about sources whose state changed since it was
 /// last reported, and the new state stored as reported (also when it is not worth a notice).
-pub(crate) async fn source_notices(db: &Db, sources: &[SourceConfig], now: i64) -> Vec<String> {
+pub(crate) async fn source_notices(
+    db: &Db,
+    sources: &[SourceConfig],
+    now: i64,
+    zone: Zone,
+) -> Vec<String> {
     let reports = match source_reports(db, sources, now).await {
         Ok(reports) => reports,
         Err(e) => {
@@ -816,6 +827,7 @@ pub(crate) async fn source_notices(db: &Db, sources: &[SourceConfig], now: i64) 
             report.state,
             &report.health,
             report.newest_entry_at,
+            zone,
         ));
         if let Err(e) = db
             .set_reported(&report.source.name, report.state.as_str())
@@ -950,12 +962,12 @@ pub(crate) async fn poll_loop(
             let mut filter = (*ctx.filter).clone();
             let ref_point = crate::apply_profile(profile.as_ref(), &mut filter);
             info!("Home profile updated, taken over for this round");
-            ctx = PollCtx::new(ctx.http.clone(), filter, ref_point);
+            ctx = PollCtx::new(ctx.http.clone(), filter, ref_point, ctx.zone);
         }
         poll_once(&ctx, &db, &sources, bluesky.as_ref(), false)
             .await
             .report(&alive);
-        let notices = source_notices(&db, &sources, chrono::Utc::now().timestamp()).await;
+        let notices = source_notices(&db, &sources, chrono::Utc::now().timestamp(), ctx.zone).await;
         if let Some(admins) = &links.admins {
             for notice in notices {
                 admins.send(notice).ok();
@@ -1066,7 +1078,7 @@ mod tests {
 
     async fn run(source: SourceConfig, item: FeedItem) -> ProcessOutcome {
         process_item(
-            PollCtx::new(Http::offline(), filter(), None),
+            PollCtx::new(Http::offline(), filter(), None, Zone::DEFAULT),
             source,
             item,
             false,
@@ -1150,7 +1162,12 @@ mod tests {
         item.venue = Some("Musterstraße 1".to_owned());
 
         // Offline: the venue address is a known geocoder miss.
-        let ctx = PollCtx::new(Http::offline(), filter(), Some((52.4736, 13.4205)));
+        let ctx = PollCtx::new(
+            Http::offline(),
+            filter(),
+            Some((52.4736, 13.4205)),
+            Zone::DEFAULT,
+        );
         ctx.geocoder
             .cache
             .insert("Musterstraße 1".to_owned(), Vec::new());
@@ -1172,7 +1189,7 @@ mod tests {
         item.link = Some("https://unreachable.test/report".to_owned());
         let run = |final_attempt| {
             process_item(
-                PollCtx::new(Http::offline(), filter(), None),
+                PollCtx::new(Http::offline(), filter(), None, Zone::DEFAULT),
                 source(Some(9000.0), None),
                 item.clone(),
                 final_attempt,
@@ -1235,7 +1252,7 @@ mod tests {
     }
 
     async fn rounds(http: &Http, sources: &[SourceConfig], db: &Db, n: usize) {
-        let ctx = PollCtx::new(http.clone(), filter(), None);
+        let ctx = PollCtx::new(http.clone(), filter(), None, Zone::DEFAULT);
         for _ in 0..n {
             poll_once(&ctx, db, sources, None, true).await;
         }
@@ -1339,7 +1356,7 @@ mod tests {
 
     async fn run_on(http: Http, item: FeedItem) -> ProcessOutcome {
         process_item(
-            PollCtx::new(http, filter(), None),
+            PollCtx::new(http, filter(), None, Zone::DEFAULT),
             source(Some(9000.0), None),
             item,
             false,
@@ -1417,7 +1434,7 @@ mod tests {
         );
         let http = Http::recorded(recorded.clone());
         let sources = [feed("Big Pages", "https://feed.test/rss")];
-        let ctx = PollCtx::new(http, filter(), None);
+        let ctx = PollCtx::new(http, filter(), None, Zone::DEFAULT);
 
         poll_once(&ctx, &db, &sources, None, false).await;
         poll_once(&ctx, &db, &sources, None, false).await;
@@ -1450,7 +1467,12 @@ mod tests {
         let recorded =
             Arc::new(crate::fetch::Recorded::new().route("https://ok.test/", 200, &police_feed()));
         let sources = [feed("Fine Feed", "https://ok.test/rss")];
-        let ctx = PollCtx::new(Http::recorded(recorded.clone()), filter(), None);
+        let ctx = PollCtx::new(
+            Http::recorded(recorded.clone()),
+            filter(),
+            None,
+            Zone::DEFAULT,
+        );
 
         let summary = poll_once(&ctx, &db, &sources, None, true).await;
 
@@ -1532,9 +1554,9 @@ mod tests {
         let now = || chrono::Utc::now().timestamp();
 
         rounds(&answer(rss_dated("old", 60)), &sources, &db, 1).await;
-        let first = source_notices(&db, &sources, now()).await;
+        let first = source_notices(&db, &sources, now(), Zone::DEFAULT).await;
         rounds(&answer(rss_dated("old", 60)), &sources, &db, 1).await;
-        let second = source_notices(&db, &sources, now()).await;
+        let second = source_notices(&db, &sources, now(), Zone::DEFAULT).await;
 
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(first[0].contains("„Old Blog“ ist veraltet"), "{first:?}");
@@ -1542,8 +1564,8 @@ mod tests {
         assert_eq!(reported(db.clone()).await.as_deref(), Some("stale"));
 
         rounds(&answer(rss_dated("fresh", 1)), &sources, &db, 1).await;
-        let recovered = source_notices(&db, &sources, now()).await;
-        let after = source_notices(&db, &sources, now()).await;
+        let recovered = source_notices(&db, &sources, now(), Zone::DEFAULT).await;
+        let after = source_notices(&db, &sources, now(), Zone::DEFAULT).await;
 
         assert_eq!(
             recovered,
@@ -1573,12 +1595,27 @@ mod tests {
             SourceState::Silent
         );
         assert_eq!(
-            source_notice(&search, SourceState::Ok, SourceState::Silent, &health, old),
+            source_notice(
+                &search,
+                SourceState::Ok,
+                SourceState::Silent,
+                &health,
+                old,
+                Zone::DEFAULT
+            ),
             None
         );
         let blog = feed("S", "https://s.test/");
         assert_eq!(source_state(&blog, &health, old, now), SourceState::Stale);
-        assert!(source_notice(&blog, SourceState::Ok, SourceState::Silent, &health, old).is_some());
+        assert!(source_notice(
+            &blog,
+            SourceState::Ok,
+            SourceState::Silent,
+            &health,
+            old,
+            Zone::DEFAULT
+        )
+        .is_some());
     }
 
     /// The date a stale source's newest entry is from is Berlin's (23:30 UTC is the next day).
@@ -1602,7 +1639,8 @@ mod tests {
                 SourceState::Ok,
                 SourceState::Stale,
                 &health,
-                Some(newest)
+                Some(newest),
+                Zone::DEFAULT
             )
             .as_deref(),
             Some("🕸️ Quelle „Blog“ ist veraltet: der neueste Eintrag ist vom 21.11.2026")

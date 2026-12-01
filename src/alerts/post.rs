@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use mxbot_common::{
+    clock::Zone,
     format::{Message, Notify},
     live::{Edited, Given, Live, View},
     matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId},
@@ -20,13 +21,17 @@ pub(crate) enum DwdEditResult {
     Failed,
 }
 
-pub(super) fn format_rfc3339_validity(start: Option<&str>, end: Option<&str>) -> Option<String> {
+pub(super) fn format_rfc3339_validity(
+    start: Option<&str>,
+    end: Option<&str>,
+    zone: Zone,
+) -> Option<String> {
     let start = start
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&chrono::Local));
+        .map(|dt| dt.with_timezone(&zone.tz()));
     let end = end
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&chrono::Local));
+        .map(|dt| dt.with_timezone(&zone.tz()));
 
     match (start, end) {
         (Some(start), Some(end)) if start.date_naive() == end.date_naive() => Some(format!(
@@ -327,8 +332,9 @@ fn edit_transaction_id(room_id: &str, event_id: &EventId, plain: &str) -> OwnedT
 pub(super) fn append_allclear_to_warning(
     original_plain: &str,
     original_html: &str,
+    zone: Zone,
 ) -> (String, String) {
-    let time = chrono::Local::now().format("%H:%M").to_string();
+    let time = zone.now().format("%H:%M").to_string();
     let new_plain =
         format!("{original_plain}\n\n---\n✅ Entwarnung ({time}): Diese Warnung gilt nicht mehr.");
     let new_html = format!(

@@ -3,6 +3,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result};
+use mxbot_common::clock::Zone;
 use tracing::{info, warn};
 
 use super::fetch_api;
@@ -78,6 +79,7 @@ pub(super) async fn check_nina(
     http: &Http,
     db: &Db,
     ags: &str,
+    zone: Zone,
 ) -> Result<()> {
     let json = fetch_nina_dashboard(http, ags).await?;
     let warnings = json.as_array().context("NINA response is not an array")?;
@@ -108,8 +110,11 @@ pub(super) async fn check_nina(
         if data["msgType"].as_str() == Some("Cancel") {
             match db.get_active_nina_warning(&active_key).await? {
                 Some(active) => {
-                    let (plain, html) =
-                        append_allclear_to_warning(&active.original_plain, &active.original_html);
+                    let (plain, html) = append_allclear_to_warning(
+                        &active.original_plain,
+                        &active.original_html,
+                        zone,
+                    );
                     match edit_alert_message_in_rooms(
                         client,
                         &active_key,
@@ -148,7 +153,7 @@ pub(super) async fn check_nina(
             continue;
         }
 
-        let desc = format_nina_description(data);
+        let desc = format_nina_description(data, zone);
         let link = format!("https://warnung.bund.de/meldung/{id}");
         let (plain, html) = format_alert("NINA/warnung.bund.de", headline, &desc, Some(&link));
 
@@ -157,7 +162,8 @@ pub(super) async fn check_nina(
             // A rise in severity is a new message (an edit does not notify), posted before
             // the edit; when it does not reach every room, both wait for the next poll.
             if nina_severity_rose(active.severity.as_deref(), severity) {
-                let (up_plain, up_html) = format_nina_escalation(data, headline, active.seen_at);
+                let (up_plain, up_html) =
+                    format_nina_escalation(data, headline, active.seen_at, zone);
                 let reply_to: std::collections::HashMap<String, String> =
                     serde_json::from_str(&active.event_ids_json).unwrap_or_default();
                 let key = nina_escalation_key(&alert_key, severity.unwrap_or(""));
@@ -285,7 +291,7 @@ pub(super) fn nina_alert_key(id: &str, data: &serde_json::Value) -> String {
     format!("nina:{id}:{sent}:{effective}:{expires}:{severity}")
 }
 
-pub(super) fn format_nina_description(data: &serde_json::Value) -> String {
+pub(super) fn format_nina_description(data: &serde_json::Value, zone: Zone) -> String {
     let mut lines = Vec::new();
 
     if let Some(area) = data["area"]
@@ -297,7 +303,7 @@ pub(super) fn format_nina_description(data: &serde_json::Value) -> String {
     }
 
     if let Some(valid) =
-        format_rfc3339_validity(data["effective"].as_str(), data["expires"].as_str())
+        format_rfc3339_validity(data["effective"].as_str(), data["expires"].as_str(), zone)
     {
         lines.push(format!("🕒 {valid}"));
     }
@@ -402,6 +408,7 @@ pub(super) fn format_nina_escalation(
     data: &serde_json::Value,
     headline: &str,
     original_at: i64,
+    zone: Zone,
 ) -> (String, String) {
     let severity = data["severity"].as_str().unwrap_or("");
     let emoji = if nina_severity_rank(severity) >= 4 {
@@ -409,10 +416,11 @@ pub(super) fn format_nina_escalation(
     } else {
         "🟠"
     };
-    let validity = format_rfc3339_validity(data["effective"].as_str(), data["expires"].as_str())
-        .unwrap_or_default();
+    let validity =
+        format_rfc3339_validity(data["effective"].as_str(), data["expires"].as_str(), zone)
+            .unwrap_or_default();
     let original = chrono::DateTime::from_timestamp(original_at, 0)
-        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .map(|t| t.with_timezone(&zone.tz()).format("%H:%M").to_string())
         .unwrap_or_default();
     let lines = [
         format!(

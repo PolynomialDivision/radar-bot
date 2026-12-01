@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use html5ever::tendril::{StrTendril, TendrilSink};
+use mxbot_common::clock::Zone;
 use scraper::{node::Node, ElementRef, Html, HtmlTreeSink, Selector};
 
 /// A node of a parsed document (ego_tree's, which scraper does not re-export).
@@ -529,10 +530,10 @@ fn district_in(doc: &Html) -> Option<String> {
 /// updated old article is still an old event.
 #[cfg(test)]
 pub(crate) fn page_published_at(html: &str) -> Option<i64> {
-    published_at_in(&Html::parse_document(html))
+    published_at_in(&Html::parse_document(html), Zone::DEFAULT)
 }
 
-fn published_at_in(doc: &Html) -> Option<i64> {
+fn published_at_in(doc: &Html, zone: Zone) -> Option<i64> {
     const META_NAMES: &[&str] = &[
         "article:published_time",
         "og:article:published_time",
@@ -550,7 +551,7 @@ fn published_at_in(doc: &Html) -> Option<i64> {
                 .as_str()
                 .map(str::to_owned)
         })
-        .and_then(|value| parse_page_date(&value))
+        .and_then(|value| parse_page_date(&value, zone))
 }
 
 /// schema.org types of a news article.
@@ -613,13 +614,13 @@ fn paywalled_in(doc: &Html) -> bool {
     })
 }
 
-fn parse_page_date(value: &str) -> Option<i64> {
+fn parse_page_date(value: &str, zone: Zone) -> Option<i64> {
     let value = value.trim();
     parse_feed_date(value)
         .or_else(|| {
             chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
                 .ok()
-                .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+                .and_then(|dt| dt.and_local_timezone(zone.tz()).earliest())
                 .map(|dt| dt.timestamp())
         })
         .or_else(|| {
@@ -897,7 +898,7 @@ fn page_text(response: &crate::fetch::Response) -> String {
 }
 
 /// Fetch a URL and return the article body plus resolved link metadata.
-pub(crate) async fn fetch_article(http: &Http, url: &str, title: &str) -> Page {
+pub(crate) async fn fetch_article(http: &Http, url: &str, title: &str, zone: Zone) -> Page {
     let response = match http
         .get_capped(url, &[], Duration::from_secs(10), MAX_PAGE_BYTES)
         .await
@@ -937,7 +938,7 @@ pub(crate) async fn fetch_article(http: &Http, url: &str, title: &str) -> Page {
     // Parsing a large page takes a while: off the async runtime, with a deadline.
     let title = title.to_owned();
     let feed_url = url.to_owned();
-    let reading = tokio::task::spawn_blocking(move || read_page(&feed_url, &html, &title));
+    let reading = tokio::task::spawn_blocking(move || read_page(&feed_url, &html, &title, zone));
     match tokio::time::timeout(READ_TIMEOUT, reading).await {
         Ok(Ok(Ok(Some(article)))) if article.paywalled => {
             Page::NotAnArticle("paywalled".to_owned())
@@ -953,6 +954,7 @@ pub(crate) fn read_page(
     feed_url: &str,
     html: &str,
     title: &str,
+    zone: Zone,
 ) -> Result<Option<ArticleFetch>, TooComplex> {
     let doc = parse_page(html)?;
     if looks_like_google_url(feed_url) && google_block_in(&doc) {
@@ -969,7 +971,7 @@ pub(crate) fn read_page(
     Ok(Some(ArticleFetch {
         resolved_link,
         link_note,
-        published_at: published_at_in(&doc),
+        published_at: published_at_in(&doc, zone),
         event: event_location_in(&doc),
         district: district_in(&doc),
         text,
@@ -988,6 +990,17 @@ mod tests {
         assert_eq!(page_published_at(html), Some(1_782_900_000));
         let html = r#"<meta property="article:published_time" content="2026-11-21T00:30:00">"#;
         assert_eq!(page_published_at(html), Some(1_795_217_400));
+    }
+
+    /// A page date without a zone is read in the bot's zone.
+    #[test]
+    fn a_page_date_without_a_zone_follows_the_bots_zone() {
+        let new_york = Zone("America/New_York".parse().unwrap());
+        // 12:00 in New York (summer time) is 16:00 UTC
+        assert_eq!(
+            parse_page_date("2026-07-01T12:00:00", new_york),
+            Some(1_782_900_000 + 6 * 3600)
+        );
     }
 
     #[test]
@@ -1116,7 +1129,7 @@ mod tests {
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let started = Instant::now();
-                let read = read_page("https://example.com/a", &html, "Titel");
+                let read = read_page("https://example.com/a", &html, "Titel", Zone::DEFAULT);
                 (started.elapsed(), matches!(read, Err(TooComplex)))
             })
             .expect("spawn")
@@ -1364,6 +1377,7 @@ mod tests {
             "https://news.google.com/rss/articles/abc",
             GOOGLE_BLOCK_PAGE,
             "Brand in der Perleberger Straße",
+            Zone::DEFAULT,
         );
 
         assert!(matches!(read, Ok(None)));
@@ -1391,7 +1405,7 @@ mod tests {
             "https://news.google.com/rss/articles/blocked",
             "https://news.google.com/rss/articles/consent",
         ] {
-            let fetched = fetch_article(&http, url, "Brand").await;
+            let fetched = fetch_article(&http, url, "Brand", Zone::DEFAULT).await;
             assert!(matches!(fetched, Page::Failed), "{url}");
         }
     }
@@ -1410,7 +1424,7 @@ mod tests {
             page,
         )));
 
-        let fetched = fetch_article(&http, "https://paper.test/a", "Brand").await;
+        let fetched = fetch_article(&http, "https://paper.test/a", "Brand", Zone::DEFAULT).await;
 
         assert!(matches!(fetched, Page::NotAnArticle(why) if why == "paywalled"));
     }
