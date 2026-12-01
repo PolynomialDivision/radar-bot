@@ -981,6 +981,15 @@ pub(crate) fn read_page(
 mod tests {
     use super::*;
 
+    /// A page date without a zone is a time in Berlin (summer time: two hours before UTC).
+    #[test]
+    fn a_page_date_without_a_zone_is_berlin_time() {
+        let html = r#"<meta property="article:published_time" content="2026-07-01T12:00:00">"#;
+        assert_eq!(page_published_at(html), Some(1_782_900_000));
+        let html = r#"<meta property="article:published_time" content="2026-11-21T00:30:00">"#;
+        assert_eq!(page_published_at(html), Some(1_795_217_400));
+    }
+
     #[test]
     fn page_publish_date_comes_from_meta_or_json_ld() {
         let meta =

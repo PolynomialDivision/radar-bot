@@ -1581,6 +1581,34 @@ mod tests {
         assert!(source_notice(&blog, SourceState::Ok, SourceState::Silent, &health, old).is_some());
     }
 
+    /// The date a stale source's newest entry is from is Berlin's (23:30 UTC is the next day).
+    #[test]
+    fn a_stale_source_names_the_day_of_its_newest_entry_in_berlin() {
+        let health = store::SourceHealth {
+            source_name: "S".to_owned(),
+            first_polled_at: 0,
+            last_success_at: None,
+            last_item_at: None,
+            last_error: None,
+            consecutive_failures: 0,
+        };
+        let newest = "2026-11-20T23:30:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            source_notice(
+                &feed("Blog", "https://s.test/"),
+                SourceState::Ok,
+                SourceState::Stale,
+                &health,
+                Some(newest)
+            )
+            .as_deref(),
+            Some("🕸️ Quelle „Blog“ ist veraltet: der neueste Eintrag ist vom 21.11.2026")
+        );
+    }
+
     #[tokio::test]
     async fn a_feed_without_entries_is_malformed_but_an_empty_search_is_not() {
         let empty =

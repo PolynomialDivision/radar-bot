@@ -393,6 +393,32 @@ mod tests {
         })
     }
 
+    /// `utc` as the forecast's clock reads it.
+    fn clock(utc: &str) -> DateTime<Local> {
+        utc.parse::<DateTime<Utc>>().unwrap().with_timezone(&Local)
+    }
+
+    /// The forecast's hours and date are Berlin's: at 13:10 UTC (14:10 in Berlin) midday is
+    /// past, the entries for 17:00 and 21:00 UTC are evening and night, and at 23:30 UTC it is
+    /// already the next day.
+    #[test]
+    fn the_forecast_reads_its_hours_and_date_in_berlin() {
+        let json = serde_json::json!({"weather": [
+            {"timestamp": "2026-11-20T12:00:00+00:00", "icon": "cloudy", "temperature": 1.0},
+            {"timestamp": "2026-11-20T17:00:00+00:00", "icon": "rain", "temperature": 2.0},
+            {"timestamp": "2026-11-20T21:00:00+00:00", "icon": "snow", "temperature": 3.0},
+        ]});
+        let now = clock("2026-11-20T13:10:00Z");
+        assert_eq!(periods_ahead(now).collect::<Vec<_>>(), [18, 22]);
+        let rows = brightsky_rows(&json, now);
+        assert_eq!(
+            rows.iter().map(|r| (r.hour, r.temp)).collect::<Vec<_>>(),
+            [(18, 2.0), (22, 3.0)]
+        );
+        let (plain, _) = format_message(&rows, clock("2026-11-20T23:30:00Z")).unwrap();
+        assert_eq!(plain.lines().next(), Some("🌦️ Weather · Saturday, 21 Nov"));
+    }
+
     #[test]
     fn the_forecast_shows_what_is_known_and_still_ahead() {
         let json = serde_json::json!({"weather": [

@@ -1213,3 +1213,128 @@ fn a_warnings_words_are_shown_as_they_are_and_mention_nobody() {
     assert!(!sent["formatted_body"].as_str().unwrap().contains("<a "));
     assert_eq!(sent["m.mentions"], json!({}));
 }
+
+/// The milliseconds of `utc` (RFC 3339).
+fn ms(utc: &str) -> i64 {
+    utc.parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp_millis()
+}
+
+/// The time of day now in Berlin, either side of a minute that turns during the call.
+fn berlin_now_around(call: impl FnOnce() -> String) -> (String, String, String) {
+    let at = || {
+        chrono::Utc::now()
+            .with_timezone(&mxbot_common::clock::Zone::DEFAULT.tz())
+            .format("%H:%M")
+            .to_string()
+    };
+    let before = at();
+    let text = call();
+    (before, text, at())
+}
+
+/// The times in warnings are Berlin's, also where Berlin's date is not UTC's (23:30 UTC is
+/// 00:30 the next day) and in summer time.
+#[test]
+fn the_times_in_warnings_are_in_berlin() {
+    assert_eq!(
+        format_rfc3339_validity(Some("2026-11-20T23:30:00Z"), Some("2026-11-21T01:00:00Z"))
+            .as_deref(),
+        Some("Sat, 21 Nov 00:30-02:00")
+    );
+    assert_eq!(
+        format_rfc3339_validity(Some("2026-11-20T23:30:00Z"), Some("2026-11-22T09:15:00Z"))
+            .as_deref(),
+        Some("Sat, 21 Nov 00:30 - Sun, 22 Nov 10:15")
+    );
+    assert_eq!(
+        format_rfc3339_validity(Some("2026-07-01T10:00:00Z"), None).as_deref(),
+        Some("from Wed, 01 Jul 12:00")
+    );
+    assert_eq!(
+        format_rfc3339_validity(None, Some("2026-07-01T10:00:00Z")).as_deref(),
+        Some("until Wed, 01 Jul 12:00")
+    );
+    let storm = json!({
+        "event": "STURMBÖEN",
+        "level": 2,
+        "start": ms("2026-11-20T23:30:00Z"),
+        "end": ms("2026-11-21T01:00:00Z"),
+    });
+    assert_eq!(
+        format_dwd_validity(&storm).as_deref(),
+        Some("Sat, 21 Nov 00:30-02:00")
+    );
+    assert!(
+        format_dwd_description_with_continuations("Berlin", &storm, &[])
+            .contains("🕒 Sat, 21 Nov 00:30-02:00"),
+    );
+    let (plain, _) = format_dwd_escalation(&storm, ms("2026-11-20T23:30:00Z") / 1000);
+    assert_eq!(
+        plain.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "🕒 Sat, 21 Nov 00:30-02:00",
+            "Die Warnung von 00:30 wurde verschärft."
+        ]
+    );
+    let (plain, _) = format_nina_escalation(
+        &json!({"severity": "Severe", "effective": "2026-11-20T23:30:00Z",
+                "expires": "2026-11-22T09:15:00Z"}),
+        "Großbrand",
+        ms("2026-07-01T10:00:00Z") / 1000,
+    );
+    assert_eq!(
+        plain.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "🕒 Sat, 21 Nov 00:30 - Sun, 22 Nov 10:15",
+            "Die Warnung von 12:00 wurde verschärft."
+        ]
+    );
+    assert!(format_nina_description(
+        &json!({"effective": "2026-11-20T23:30:00Z", "expires": "2026-11-21T01:00:00Z"})
+    )
+    .contains("🕒 Sat, 21 Nov 00:30-02:00"));
+    // a follow-up warning ending on another day than today: weekday and time
+    let primary = json!({"event": "EXTREME HITZE", "level": 51,
+                         "start": 1781946000000i64, "end": 1781974800000i64});
+    let followup = json!({"event": "STARKE HITZE", "level": 50,
+                          "start": 1781974800000i64, "end": 1782061200000i64});
+    assert_eq!(
+        format_dwd_secondary_warning(&primary, &followup).as_deref(),
+        Some("(danach: 🟠 Starke Hitzewarnung bis Sun 19:00)")
+    );
+    let quake = json!({"properties": {"time": ms("2026-11-20T23:30:00Z")}});
+    assert_eq!(
+        super::quakes::format_usgs_description(&quake),
+        "🕒 Sat, 21 Nov 00:30"
+    );
+    let disaster = crate::FeedItem {
+        published_at: Some(ms("2026-07-01T10:00:00Z") / 1000),
+        ..Default::default()
+    };
+    assert_eq!(
+        super::quakes::format_gdacs_description(&disaster, None),
+        "🕒 Wed, 01 Jul 12:00"
+    );
+}
+
+/// The time an all-clear or a level change is noted at is the time of day in Berlin.
+#[test]
+fn an_all_clear_and_a_level_change_note_the_time_in_berlin() {
+    let (before, plain, after) =
+        berlin_now_around(|| append_allclear_to_warning("Warnung", "Warnung").0);
+    assert!(
+        plain
+            == format!("Warnung\n\n---\n✅ Entwarnung ({before}): Diese Warnung gilt nicht mehr.")
+            || plain.contains(&format!("({after})")),
+        "{plain}"
+    );
+    let (before, plain, after) = berlin_now_around(|| {
+        append_level_change_to_warning("Warnung", "Warnung", 2, 3, "UNWETTER").0
+    });
+    assert!(
+        plain.ends_with(&format!("({before}).")) || plain.ends_with(&format!("({after}).")),
+        "{plain}"
+    );
+}
