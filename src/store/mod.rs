@@ -3,8 +3,9 @@
 //!
 //! Migration 1 is the schema the bot had before numbered migrations, written so that it finds
 //! an existing store complete. A store from before them (an `items` table, no
-//! `schema_migrations`) is first brought to that shape by the column checks the bot used to run
-//! at every start ([`adopt_unversioned`]); migration 1 then changes nothing in it.
+//! `schema_migrations`) that no image adopted is refused and left as it was. The images before
+//! this one brought such a store to the shape of migration 1 by the column checks the bot used
+//! to run at every start: start one of them once, then this one.
 
 mod alerts;
 mod items;
@@ -16,11 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use mxbot_common::schedule::{Ledger, Slot};
-use mxbot_common::sqlite::{
-    self,
-    rusqlite::{params, Connection},
-    Migrations,
-};
+use mxbot_common::sqlite::{self, rusqlite::params, Migrations};
 
 pub use alerts::{DwdActiveWarning, PostKey};
 pub use items::DbItem;
@@ -48,10 +45,8 @@ pub(crate) const KEEP_STATS_DAYS: i64 = 30;
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut conn = Connection::open(path).context("Failed to open items DB")?;
-        sqlite::configure(&conn, sqlite::Options::default())?;
-        adopt_unversioned(&conn)?;
-        sqlite::migrate(&mut conn, MIGRATIONS)?;
+        let conn = sqlite::open_connection(path, MIGRATIONS, sqlite::Options::default())
+            .context("Failed to open items DB")?;
         Ok(Db(sqlite::Db::from_connection(conn)))
     }
 
@@ -116,120 +111,6 @@ impl Db {
             })
             .await
     }
-}
-
-/// A store from before numbered migrations: the column checks it ran at every start, so that
-/// it has the shape of migration 1. Nothing for a new or a versioned store.
-fn adopt_unversioned(conn: &Connection) -> Result<()> {
-    let exists = |table: &str| -> Result<bool> {
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-            params![table],
-            |r| r.get(0),
-        )?)
-    };
-    if exists("schema_migrations")? || !exists("items")? {
-        return Ok(());
-    }
-    ensure_column(conn, "items", "location_label", "TEXT")?;
-    ensure_column(conn, "items", "link_note", "TEXT")?;
-    ensure_items_state_allows_candidates(conn)?;
-    ensure_column(
-        conn,
-        "items",
-        "deliver_always",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    if exists("dwd_active_warnings")? {
-        ensure_column(conn, "dwd_active_warnings", "event_ids_json", "TEXT")?;
-        ensure_column(conn, "dwd_active_warnings", "original_plain", "TEXT")?;
-        ensure_column(conn, "dwd_active_warnings", "original_html", "TEXT")?;
-        ensure_column(
-            conn,
-            "dwd_active_warnings",
-            "start_ms",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(
-            conn,
-            "dwd_active_warnings",
-            "end_ms",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    if exists("nina_active_warnings")? {
-        ensure_column(conn, "nina_active_warnings", "event_ids_json", "TEXT")?;
-        ensure_column(conn, "nina_active_warnings", "original_plain", "TEXT")?;
-        ensure_column(conn, "nina_active_warnings", "original_html", "TEXT")?;
-    }
-    Ok(())
-}
-
-fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<mxbot_common::sqlite::rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|name| name == column);
-
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-            [],
-        )?;
-    }
-    Ok(())
-}
-
-fn ensure_items_state_allows_candidates(conn: &Connection) -> Result<()> {
-    let sql: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'",
-        [],
-        |row| row.get(0),
-    )?;
-    if sql.contains("'candidate'") {
-        return Ok(());
-    }
-
-    conn.execute_batch(
-        "
-        PRAGMA foreign_keys = OFF;
-        BEGIN TRANSACTION;
-        ALTER TABLE items RENAME TO items_old;
-        CREATE TABLE items (
-            guid             TEXT    PRIMARY KEY,
-            source_name      TEXT    NOT NULL,
-            title            TEXT    NOT NULL,
-            link             TEXT,
-            link_note        TEXT,
-            score            INTEGER NOT NULL DEFAULT 0,
-            max_score        INTEGER NOT NULL DEFAULT 0,
-            distance_m       REAL,
-            location_label   TEXT,
-            discovered_at    INTEGER NOT NULL,
-            state            TEXT    NOT NULL DEFAULT 'queued'
-                             CHECK(state IN ('queued','candidate','processing','posted','dropped')),
-            last_attempt_at  INTEGER,
-            posted_at        INTEGER,
-            error            TEXT
-        );
-        INSERT INTO items
-            (guid, source_name, title, link, link_note, score, max_score, distance_m,
-             location_label, discovered_at, state, last_attempt_at, posted_at, error)
-        SELECT
-            guid, source_name, title, link, link_note, score, max_score, distance_m,
-            location_label, discovered_at, state, last_attempt_at, posted_at, error
-        FROM items_old;
-        DROP TABLE items_old;
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_source_guid ON items(source_name, guid);
-        CREATE INDEX IF NOT EXISTS idx_state ON items(state);
-        COMMIT;
-        PRAGMA foreign_keys = ON;
-        ",
-    )
-    .context("Failed to migrate items table for candidate state")?;
-    Ok(())
 }
 
 /// The schedule's ledger (digest, forecast). It is read from and written to its own table and
@@ -363,6 +244,22 @@ const SCHEMA_V1: &str = "
         original_plain TEXT    NOT NULL,
         original_html  TEXT    NOT NULL
     );
+    -- A store from before numbered migrations that no image adopted fails here.
+    SELECT location_label, link_note, deliver_always FROM items LIMIT 0;
+    SELECT event_ids_json, original_plain, original_html, start_ms, end_ms
+      FROM dwd_active_warnings LIMIT 0;
+    SELECT event_ids_json, original_plain, original_html FROM nina_active_warnings LIMIT 0;
+";
+
+/// The last lines of migration 1: the check that a store it finds was adopted. A store that
+/// already has migration 1 never runs it again, so adding it changed no store.
+#[cfg(test)]
+const ADOPTED_CHECK: &str = "
+    -- A store from before numbered migrations that no image adopted fails here.
+    SELECT location_label, link_note, deliver_always FROM items LIMIT 0;
+    SELECT event_ids_json, original_plain, original_html, start_ms, end_ms
+      FROM dwd_active_warnings LIMIT 0;
+    SELECT event_ids_json, original_plain, original_html FROM nina_active_warnings LIMIT 0;
 ";
 
 /// Migration 2: the schedule's ledger in a table of its own, with the slots recorded so far.
@@ -466,6 +363,7 @@ mod tests {
     use super::*;
     use crate::feed::FeedItem;
     use crate::testing::test_db;
+    use mxbot_common::sqlite::rusqlite::Connection;
 
     fn item(guid: &str, source: &str, title: &str, score: i32) -> FeedItem {
         FeedItem {
@@ -612,8 +510,9 @@ mod tests {
             .unwrap()
     }
 
+    /// A store from before numbered migrations (only from a backup of before 2026-11-27 now).
     #[test]
-    fn a_store_from_before_numbered_migrations_is_adopted_without_losing_anything() {
+    fn a_store_from_before_numbered_migrations_is_refused_until_the_image_before_adopted_it() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old.db");
         let conn = raw(&old);
@@ -648,6 +547,14 @@ mod tests {
             .collect();
         let old_rows: Vec<_> = before.iter().map(|(t, c)| rows(&conn, t, c)).collect();
         drop(conn);
+
+        // refused, and left as it was: the image before still adopts it
+        let unadopted = schema(&raw(&old));
+        let error = format!("{:#}", Db::open(&old).err().unwrap());
+        assert!(error.contains("Applying migration 1"), "{error}");
+        assert_eq!(schema(&raw(&old)), unadopted);
+        assert!(!tables(&raw(&old)).contains(&"schema_migrations".to_owned()));
+        drop(the_image_before::open(&old, &migrations_before()).unwrap());
 
         drop(Db::open(&old).unwrap());
         drop(Db::open(&old).unwrap()); // a second start changes nothing
@@ -684,6 +591,7 @@ mod tests {
     /// numbered migrations, as they were (a test helper; `migrations`: its migrations).
     mod the_image_before {
         use super::super::*;
+        use mxbot_common::sqlite::rusqlite::Connection;
 
         pub fn open(path: &Path, migrations: &Migrations) -> Result<Connection> {
             let mut conn = Connection::open(path).context("Failed to open items DB")?;
@@ -811,9 +719,11 @@ mod tests {
         }
     }
 
-    /// The image before's migrations.
+    /// The image before's migrations: these, without the check at the end of migration 1.
     fn migrations_before() -> Vec<(i64, &'static str)> {
-        MIGRATIONS.to_vec()
+        let mut before = MIGRATIONS.to_vec();
+        before[0].1 = SCHEMA_V1.strip_suffix(ADOPTED_CHECK).unwrap();
+        before
     }
 
     /// `sqlite_master` as text, without `schema_migrations`.
