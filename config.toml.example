@@ -20,6 +20,7 @@ allowed_rooms = ["!REPLACE_ME:example.org"]
 # direct chat with the bot (send !admin there for help).
 # Bot-specific:
 #   !source-stats [hours]
+#   !radar vergleich [days] | korpus <words> | votes [days]
 admin_users = ["@you:matrix.org"]
 
 # Which devices receive room keys:
@@ -42,6 +43,20 @@ poll_interval_minutes = 30
 # Times to post a digest of queued items (HH:MM, 24h). Each posting drains the
 # queue, so digests never overlap. Add as many times as you like.
 digest_times = ["08:00", "20:00"]
+
+# ── Digest votes ──────────────────────────────────────────────────────────────
+# The bot puts 👍 and 👎 under each digest message, so readers can say whether it
+# was worth reading. A reaction is on a whole message, and one digest message
+# lists up to 15 entries: a vote is for the message, and for its entry only
+# where it has one. Admins see the counts per message, with the bot's rating of
+# each entry, in `!radar votes [days]` (default 7, at most 30), read from the
+# homeserver at that moment: each person's latest 👍 or 👎 counts once, a vote
+# taken back not at all, never who voted. Votes change nothing by themselves (no
+# threshold, source or filter). The bot keeps which message showed which entries
+# for 30 days (digest-messages.json in the store).
+# false: no buttons, nothing kept, no `!radar votes` (as before).
+[digest]
+votes = true
 
 # ── Filter ────────────────────────────────────────────────────────────────────
 [filter]

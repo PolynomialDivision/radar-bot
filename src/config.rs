@@ -27,6 +27,24 @@ pub(crate) struct Config {
     pub(crate) weather: WeatherConfig,
     #[serde(default)]
     pub(crate) http: HttpConfig,
+    #[serde(default)]
+    pub(crate) digest: DigestConfig,
+}
+
+/// `[digest]`: what the digest offers besides its entries.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DigestConfig {
+    /// 👍 and 👎 under each digest message, counted for the admins (`!radar votes`); off: the
+    /// digest as before. Default on.
+    #[serde(default = "default_true")]
+    pub(crate) votes: bool,
+}
+
+impl Default for DigestConfig {
+    fn default() -> Self {
+        Self { votes: true }
+    }
 }
 
 /// `[http]`: the User-Agents of outbound requests.
@@ -578,6 +596,24 @@ mod tests {
         config.validate().unwrap();
         assert_eq!(config.filter.digest_threshold, 2);
         assert!(config.sources.len() >= 5);
+    }
+
+    #[test]
+    fn digest_votes_are_on_unless_switched_off() {
+        assert!(example().digest.votes);
+        let config = |toml: &str| -> Config {
+            toml::from_str(&format!(
+                "[matrix]\nhomeserver = \"https://example.org\"\nuser_id = \"@bot:example.org\"\ndevice_id = \"BOT\"\n{toml}"
+            ))
+            .unwrap()
+        };
+        assert!(config("").digest.votes);
+        assert!(config("[digest]").digest.votes);
+        assert!(!config("[digest]\nvotes = false").digest.votes);
+        assert!(toml::from_str::<Config>(
+            "[matrix]\nhomeserver = \"https://example.org\"\nuser_id = \"@bot:example.org\"\ndevice_id = \"BOT\"\n[digest]\nvote = true"
+        )
+        .is_err());
     }
 
     #[test]

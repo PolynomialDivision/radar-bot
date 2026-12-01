@@ -17,6 +17,7 @@ use crate::feed::html_escape;
 use crate::filter::normalize;
 use crate::geo::{format_distance, score_color};
 use crate::store::Db;
+use crate::votes::{self, Votes};
 use crate::{post_slot, store, CATCH_UP, RETRY_AFTER, SEND_FOR};
 
 // ── Message formatting ────────────────────────────────────────────────────────
@@ -554,10 +555,12 @@ pub(crate) fn digest_job(zone: Zone, digest_times: &[String]) -> Option<Job> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn digest_loop(
     client: Bot,
     job: Job,
     db: Db,
+    votes: Votes,
     min_score: i32,
     candidate_min_sources: usize,
     candidate_retention_hours: u64,
@@ -571,10 +574,12 @@ pub(crate) async fn digest_loop(
     schedule::run(job, ledger, alive, move |slot: Slot| {
         let client = client.clone();
         let db = db.clone();
+        let votes = votes.clone();
         async move {
             post_digest(
                 &client,
                 &db,
+                &votes,
                 zone,
                 &slot,
                 min_score,
@@ -618,6 +623,10 @@ pub(crate) struct DigestChunk {
     pub(crate) plain: String,
     pub(crate) html: String,
     pub(crate) guids: Vec<String>,
+    /// Its part of the digest (`1/2`), when the digest is more than one message.
+    pub(crate) part: Option<String>,
+    /// Its entries as shown, with the bot's rating.
+    pub(crate) entries: Vec<votes::Entry>,
 }
 
 /// The header of the digest posted now, with today's date in `zone`.
@@ -686,17 +695,32 @@ pub(crate) async fn prepare_digest(
         .into_iter()
         .enumerate()
         .map(|(i, chunk)| {
-            let chunk_header = if total > 1 {
-                format!("{header} ({}/{})", i + 1, total)
-            } else {
-                header.to_owned()
+            let part = (total > 1).then(|| format!("{}/{}", i + 1, total));
+            let chunk_header = match &part {
+                Some(part) => format!("{header} ({part})"),
+                None => header.to_owned(),
             };
             let (plain, html) = format_digest(&chunk, &chunk_header);
             let guids = chunk
                 .iter()
                 .flat_map(|it| it.guids.iter().cloned())
                 .collect();
-            DigestChunk { plain, html, guids }
+            let entries = chunk
+                .iter()
+                .map(|it| votes::Entry {
+                    title: it.title.clone(),
+                    score: it.score,
+                    max_score: it.max_score,
+                    sources: it.source_count,
+                })
+                .collect();
+            DigestChunk {
+                plain,
+                html,
+                guids,
+                part,
+                entries,
+            }
         })
         .collect())
 }
@@ -704,10 +728,13 @@ pub(crate) async fn prepare_digest(
 /// The digest of `slot`: everything queued since the last one. Chunks that
 /// did not get through are requeued and the digest is tried again after
 /// [`RETRY_AFTER`]; each chunk's transaction IDs name the slot and its
-/// items, so rooms that already have it get no second copy.
+/// items, so rooms that already have it get no second copy. With `votes`
+/// on, each message that went out gets its 👍 and 👎 and is remembered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_digest(
     client: &Bot,
     db: &Db,
+    votes: &Votes,
     zone: Zone,
     slot: &Slot,
     min_score: i32,
@@ -740,6 +767,15 @@ pub(crate) async fn post_digest(
     for chunk in chunks {
         let key = digest_post_key(slot, &chunk.guids);
         let delivered = post_slot(client, &chunk.plain, &chunk.html, &key, deadline).await;
+        let message = votes::DigestMessage {
+            key: key.clone(),
+            slot: slot.local.format("%Y-%m-%d %H:%M").to_string(),
+            part: chunk.part.clone(),
+            posted_at: chrono::Utc::now().timestamp(),
+            copies: Vec::new(),
+            entries: chunk.entries.clone(),
+        };
+        votes.posted(&client.client, message, &delivered.sent).await;
         if let Outcome::RetryIn(after) = delivered.outcome(RETRY_AFTER) {
             warn!(
                 "Digest: post failed, requeueing {} item(s) for retry",

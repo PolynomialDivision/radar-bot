@@ -26,6 +26,7 @@ mod store;
 mod testing;
 #[cfg(test)]
 mod vote_tests;
+mod votes;
 mod weather;
 
 use crate::config::derive_warning_region_keywords;
@@ -118,10 +119,36 @@ const COMMANDS: Commands = Commands::flat(&[
         .admin(),
 ]);
 
-/// Admin-only `!radar vergleich [days]` and `!radar korpus <words>`.
-async fn radar_reply(db: &Db, args: &str, store_dir: &std::path::Path) -> String {
+/// [`COMMANDS`] with the digest votes (`[digest] votes`).
+const COMMANDS_WITH_VOTES: Commands = Commands::flat(&[
+    Spec::new("source-stats", "📊", "items per source")
+        .usage("[hours]")
+        .admin(),
+    Spec::new(
+        "radar",
+        "🔍",
+        "shadow comparison, corpus candidates, digest votes",
+    )
+    .usage("vergleich [days] | korpus <words> | votes [days]")
+    .admin(),
+]);
+
+/// Admin-only `!radar vergleich [days]`, `!radar korpus <words>` and, with the digest votes,
+/// `!radar votes [days]`.
+async fn radar_reply(
+    db: &Db,
+    args: &str,
+    store_dir: &std::path::Path,
+    bot: &Bot,
+    votes: &votes::Votes,
+) -> String {
     let (sub, rest) = args.trim().split_once(' ').unwrap_or((args.trim(), ""));
     match sub {
+        "votes" if votes.is_on() => {
+            votes
+                .overview(&bot.client, rest, chrono::Utc::now().timestamp())
+                .await
+        }
         "vergleich" => {
             let days = compare::days_of(rest);
             let since = chrono::Utc::now().timestamp() - i64::from(days) * 86_400;
@@ -143,6 +170,9 @@ async fn radar_reply(db: &Db, args: &str, store_dir: &std::path::Path) -> String
                     "❌ Vormerken fehlgeschlagen.".to_owned()
                 }
             }
+        }
+        _ if votes.is_on() => {
+            "🔍 !radar vergleich [Tage] · !radar korpus <Wörter> · !radar votes [days]".to_owned()
         }
         _ => "🔍 !radar vergleich [Tage] · !radar korpus <Wörter>".to_owned(),
     }
@@ -438,15 +468,22 @@ async fn main() -> Result<()> {
         .await?;
 
     let db = Db::open(&store_dir.join("items.db"))?;
+    let votes = votes::Votes::open(&store_dir, config.digest.votes).await?;
     supervise_ticking(
         "radar retention",
         Duration::from_secs(2 * 86_400),
         |alive| retention_loop(db.clone(), alive),
     );
 
-    inbound(&bot, db.clone(), source_configs.clone(), store_dir.clone())
-        .start()
-        .await?;
+    inbound(
+        &bot,
+        db.clone(),
+        source_configs.clone(),
+        store_dir.clone(),
+        votes.clone(),
+    )
+    .start()
+    .await?;
 
     info!("Performing initial sync...");
     bot.initial_sync().await;
@@ -487,6 +524,7 @@ async fn main() -> Result<()> {
                 bot.clone(),
                 job,
                 db.clone(),
+                votes.clone(),
                 config.filter.digest_threshold,
                 config.filter.candidate_min_sources,
                 config.filter.candidate_retention_hours,
@@ -752,19 +790,31 @@ fn inbound(
     db: Db,
     source_configs: Arc<Vec<SourceConfig>>,
     store_dir: std::path::PathBuf,
+    votes: votes::Votes,
 ) -> InboundBuilder {
+    let commands = if votes.is_on() {
+        COMMANDS_WITH_VOTES
+    } else {
+        COMMANDS
+    };
+    let own = bot.clone();
     bot.inbound()
-        .commands(COMMANDS)
+        .commands(commands)
         .on_command(move |event: Event, command: Command| {
-            let (db, source_configs, store_dir) =
-                (db.clone(), source_configs.clone(), store_dir.clone());
+            let (db, source_configs, store_dir, bot, votes) = (
+                db.clone(),
+                source_configs.clone(),
+                store_dir.clone(),
+                own.clone(),
+                votes.clone(),
+            );
             async move {
                 let reply = match &command.call {
                     Call::Run { .. } if command.is("source-stats") => {
                         source_stats_reply(&db, command.rest(), &source_configs).await
                     }
                     Call::Run { .. } if command.is("radar") => {
-                        radar_reply(&db, command.rest(), &store_dir).await
+                        radar_reply(&db, command.rest(), &store_dir, &bot, &votes).await
                     }
                     Call::Refused(_) => {
                         warn!("Admin command from non-admin {}, ignored", event.sender);
