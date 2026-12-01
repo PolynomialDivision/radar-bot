@@ -210,3 +210,36 @@ async fn a_command_the_server_sends_twice_is_answered_once() {
     radar.deliver(HOUSE, vec![asked()]).await;
     assert_eq!(radar.sent().await, [line(HOUSE, STATS)]);
 }
+
+/// A notice for the admins goes into the admin's direct chat only, as plain text; without such
+/// a chat it goes nowhere (only into the log).
+#[tokio::test]
+async fn a_notice_for_the_admins_goes_into_their_direct_chats_only() {
+    let radar = radar_bot().await;
+    tell_admins(&radar.bot, "⚠️ Source down\nsecond line").await;
+    let sent = radar.server.sent().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].room.as_str(), ADMIN_DM);
+    assert_eq!(sent[0].event_type, "m.room.message");
+    assert_eq!(
+        sent[0].content,
+        serde_json::json!({"msgtype": "m.text", "body": "⚠️ Source down\nsecond line",
+                           "m.mentions": {}})
+    );
+
+    // a bot with no admin's direct chat: nothing sent
+    let server = Homeserver::new().await;
+    let store = std::env::temp_dir().join(format!("radar-inbound-{}", TransactionId::new()));
+    let bot = server
+        .start_bot(
+            &store,
+            &security("admin_users = [\"@admin:example.org\"]\nallowed_rooms = \"all\""),
+        )
+        .await
+        .unwrap();
+    server.join(&bot, room(HOUSE)).await;
+    server.accept_sends().await;
+    tell_admins(&bot, "⚠️ Source down").await;
+    assert!(server.sent().await.is_empty());
+    let _ = std::fs::remove_dir_all(&store);
+}
