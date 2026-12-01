@@ -53,7 +53,6 @@ use mxbot_common::{
     clock::Zone,
     dispatch::{Call, Command, Event, InboundBuilder},
     format::Message,
-    matrix_sdk::Room,
     schedule::{self, Delivered},
     send::{self, SendKey},
     supervise::{self, supervise, supervise_ticking, Alive},
@@ -236,21 +235,19 @@ async fn source_stats_reply(db: &Db, args: &str, sources: &[SourceConfig]) -> St
 
 /// `text` to the admins, in their direct chats with the bot; without one it is only logged.
 async fn tell_admins(bot: &Bot, text: &str) {
-    let chats: Vec<Room> = bot
-        .client
-        .joined_rooms()
-        .into_iter()
-        .filter(|room| bot.admin.is_admin_dm(room))
-        .collect();
-    if chats.is_empty() {
+    let admins = bot.admins();
+    if send::admin_rooms(&bot.client, &admins).is_empty() {
         warn!("No admin chat for: {text}");
         return;
     }
-    for room in chats {
-        if let Err(e) = send::post(&room, &Message::plain(text), &SendKey::fresh()).await {
-            error!("Failed to tell the admins in {}: {e}", room.room_id());
-        }
-    }
+    // a chat it failed in is logged there
+    let _ = send::tell_admins(
+        &bot.client,
+        &admins,
+        &Message::plain(text),
+        &SendKey::fresh(),
+    )
+    .await;
 }
 
 /// The weekly summary of sources that are not ok: Monday, at the first digest time.
