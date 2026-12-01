@@ -680,6 +680,195 @@ mod tests {
         );
     }
 
+    /// The image before this one: its `Db::open` and the schema steps it ran before the
+    /// numbered migrations, as they were (a test helper; `migrations`: its migrations).
+    mod the_image_before {
+        use super::super::*;
+
+        pub fn open(path: &Path, migrations: &Migrations) -> Result<Connection> {
+            let mut conn = Connection::open(path).context("Failed to open items DB")?;
+            sqlite::configure(&conn, sqlite::Options::default())?;
+            adopt_unversioned(&conn)?;
+            sqlite::migrate(&mut conn, migrations)?;
+            Ok(conn)
+        }
+
+        fn adopt_unversioned(conn: &Connection) -> Result<()> {
+            let exists = |table: &str| -> Result<bool> {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |r| r.get(0),
+                )?)
+            };
+            if exists("schema_migrations")? || !exists("items")? {
+                return Ok(());
+            }
+            ensure_column(conn, "items", "location_label", "TEXT")?;
+            ensure_column(conn, "items", "link_note", "TEXT")?;
+            ensure_items_state_allows_candidates(conn)?;
+            ensure_column(
+                conn,
+                "items",
+                "deliver_always",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            if exists("dwd_active_warnings")? {
+                ensure_column(conn, "dwd_active_warnings", "event_ids_json", "TEXT")?;
+                ensure_column(conn, "dwd_active_warnings", "original_plain", "TEXT")?;
+                ensure_column(conn, "dwd_active_warnings", "original_html", "TEXT")?;
+                ensure_column(
+                    conn,
+                    "dwd_active_warnings",
+                    "start_ms",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+                ensure_column(
+                    conn,
+                    "dwd_active_warnings",
+                    "end_ms",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
+            if exists("nina_active_warnings")? {
+                ensure_column(conn, "nina_active_warnings", "event_ids_json", "TEXT")?;
+                ensure_column(conn, "nina_active_warnings", "original_plain", "TEXT")?;
+                ensure_column(conn, "nina_active_warnings", "original_html", "TEXT")?;
+            }
+            Ok(())
+        }
+
+        fn ensure_column(
+            conn: &Connection,
+            table: &str,
+            column: &str,
+            definition: &str,
+        ) -> Result<()> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let exists = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<mxbot_common::sqlite::rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .any(|name| name == column);
+
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+            Ok(())
+        }
+
+        fn ensure_items_state_allows_candidates(conn: &Connection) -> Result<()> {
+            let sql: String = conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'",
+                [],
+                |row| row.get(0),
+            )?;
+            if sql.contains("'candidate'") {
+                return Ok(());
+            }
+
+            conn.execute_batch(
+                "
+                PRAGMA foreign_keys = OFF;
+                BEGIN TRANSACTION;
+                ALTER TABLE items RENAME TO items_old;
+                CREATE TABLE items (
+                    guid             TEXT    PRIMARY KEY,
+                    source_name      TEXT    NOT NULL,
+                    title            TEXT    NOT NULL,
+                    link             TEXT,
+                    link_note        TEXT,
+                    score            INTEGER NOT NULL DEFAULT 0,
+                    max_score        INTEGER NOT NULL DEFAULT 0,
+                    distance_m       REAL,
+                    location_label   TEXT,
+                    discovered_at    INTEGER NOT NULL,
+                    state            TEXT    NOT NULL DEFAULT 'queued'
+                                     CHECK(state IN ('queued','candidate','processing','posted','dropped')),
+                    last_attempt_at  INTEGER,
+                    posted_at        INTEGER,
+                    error            TEXT
+                );
+                INSERT INTO items
+                    (guid, source_name, title, link, link_note, score, max_score, distance_m,
+                     location_label, discovered_at, state, last_attempt_at, posted_at, error)
+                SELECT
+                    guid, source_name, title, link, link_note, score, max_score, distance_m,
+                    location_label, discovered_at, state, last_attempt_at, posted_at, error
+                FROM items_old;
+                DROP TABLE items_old;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_source_guid ON items(source_name, guid);
+                CREATE INDEX IF NOT EXISTS idx_state ON items(state);
+                COMMIT;
+                PRAGMA foreign_keys = ON;
+                ",
+            )
+            .context("Failed to migrate items table for candidate state")?;
+            Ok(())
+        }
+    }
+
+    /// The image before's migrations.
+    fn migrations_before() -> Vec<(i64, &'static str)> {
+        MIGRATIONS.to_vec()
+    }
+
+    /// `sqlite_master` as text, without `schema_migrations`.
+    fn schema(conn: &Connection) -> Vec<(String, String, Option<String>)> {
+        conn.prepare(
+            "SELECT type, name, sql FROM sqlite_master
+              WHERE name NOT LIKE 'sqlite_%' AND name != 'schema_migrations' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// A row in every table the bot fills, through its own queries.
+    async fn with_rows(db: &Db) {
+        db.insert_queued(&item("a", "Source A", "Brand in der Perleberger Straße", 4))
+            .await
+            .unwrap();
+        let job = crate::weather::weather_job(
+            mxbot_common::clock::Zone::DEFAULT,
+            mxbot_common::config::TimeOfDay::new(8, 0),
+        );
+        let slot = job.latest("2026-11-20T08:00:00Z".parse().unwrap()).unwrap();
+        db.mark_done("weather", &slot).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_image_before_opens_a_store_this_one_opened_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // made by this image; by the image before, then opened by this one
+        let (ours, theirs) = (dir.path().join("ours.db"), dir.path().join("theirs.db"));
+        let db = Db::open(&ours).unwrap();
+        with_rows(&db).await;
+        drop(db);
+        drop(the_image_before::open(&theirs, &migrations_before()).unwrap());
+        let theirs_before = schema(&raw(&theirs));
+        let db = Db::open(&theirs).unwrap();
+        with_rows(&db).await;
+        drop(db);
+        assert_eq!(schema(&raw(&theirs)), theirs_before);
+
+        for path in [&ours, &theirs] {
+            let before = (schema(&raw(path)), versions(&raw(path)));
+            drop(the_image_before::open(path, &migrations_before()).unwrap());
+            assert_eq!((schema(&raw(path)), versions(&raw(path))), before);
+            // and this one again, the rows as they were
+            let db = Db::open(path).unwrap();
+            assert!(!db.is_new("a").await.unwrap());
+            assert!(db.has_ledger_rows("weather").await.unwrap());
+        }
+        assert_eq!(schema(&raw(&ours)), schema(&raw(&theirs)));
+    }
+
     #[tokio::test]
     async fn the_ledger_is_kept_in_both_tables() {
         let job = crate::weather::weather_job(
