@@ -30,10 +30,6 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
-# No panic = "abort" (unlike the other bots): panics are caught on purpose in
-# each feed and each item (data from outside), one bad entry costs only itself.
-# Its background loops still end the bot on a panic (mxbot_common::supervise).
-
 [dev-dependencies]
 # The mock homeserver (mxbot_common::testing) for what the bot receives.
 mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
