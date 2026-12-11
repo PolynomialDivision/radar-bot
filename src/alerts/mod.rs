@@ -68,7 +68,7 @@ pub async fn alert_loop(
     loop {
         alive.tick();
         // The checks that failed this round, for the status file.
-        let mut failed: Vec<(&str, String)> = Vec::new();
+        let mut failed: Vec<FailedCheck> = Vec::new();
         let (ref_point, nina_ags) = match config.home.borrow().as_ref() {
             Some(home) => (Some(home.point()), home.nina_ags.clone()),
             None => (None, None),
@@ -76,7 +76,7 @@ pub async fn alert_loop(
         if let Some(ref ags) = nina_ags {
             if let Err(e) = check_nina(&client, &http, &db, ags, config.zone).await {
                 warn!("NINA check failed: {e:#}");
-                failed.push(("NINA", format!("{e:#}")));
+                failed.push(FailedCheck::new("NINA", &e));
             }
         }
         if !config.dwd_region_keywords.is_empty() {
@@ -96,7 +96,7 @@ pub async fn alert_loop(
             .await
             {
                 warn!("DWD weather-warning check failed: {e:#}");
-                failed.push(("DWD", format!("{e:#}")));
+                failed.push(FailedCheck::new("DWD", &e));
             } else if reconcile_active_messages {
                 last_dwd_reconcile = Some(Instant::now());
             }
@@ -113,7 +113,7 @@ pub async fn alert_loop(
             .await
             {
                 warn!("USGS check failed: {e:#}");
-                failed.push(("USGS", format!("{e:#}")));
+                failed.push(FailedCheck::new("USGS", &e));
             }
             if let Err(e) = check_gdacs(
                 &client,
@@ -126,7 +126,7 @@ pub async fn alert_loop(
             .await
             {
                 warn!("GDACS check failed: {e:#}");
-                failed.push(("GDACS", format!("{e:#}")));
+                failed.push(FailedCheck::new("GDACS", &e));
             }
         }
         report_round(&alive, &failed);
@@ -141,33 +141,95 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// `GET url` of a warning service (`what` names it in errors), with the bot's own User-Agent:
 /// the answer when it is a success or `304 Not Modified`, else an error.
 pub(super) async fn fetch_api(http: &Http, url: &str, what: &str) -> Result<Response> {
-    let response = match http.get_api(url, &[], FETCH_TIMEOUT).await {
-        Ok(response) => response,
-        Err(FetchError::Timeout) => bail!("{what} fetch timed out"),
-        Err(e) => bail!("{what} request failed: {e}"),
-    };
+    let response = http
+        .get_api(url, &[], FETCH_TIMEOUT)
+        .await
+        .map_err(|e| fetch_error(what, e))?;
     ensure_success(response, what)
+}
+
+/// A warning service that is down, which is no fault of the bot: it timed out, could not be
+/// reached, or answered 5xx or 429 ([`is_outage`]).
+#[derive(Debug)]
+pub(super) struct Outage(String);
+
+impl std::fmt::Display for Outage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Outage {}
+
+/// Whether a check failed because its warning service is down ([`Outage`]). Everything else is
+/// the bot's to fix and stays a failure: a 404 (the address may have moved for good), an answer
+/// it cannot read, a URL it refuses.
+pub(super) fn is_outage(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<Outage>())
+}
+
+/// The error of a request to `what` that produced no answer.
+pub(super) fn fetch_error(what: &str, error: FetchError) -> anyhow::Error {
+    match error {
+        FetchError::Timeout => Outage(format!("{what} fetch timed out")).into(),
+        FetchError::Failed(why) => Outage(format!("{what} request failed: {why}")).into(),
+        e => anyhow::anyhow!("{what} request failed: {e}"),
+    }
 }
 
 /// `response` when it is a success, else an error naming `what` and the status.
 pub(super) fn ensure_success(response: Response, what: &str) -> Result<Response> {
-    if !response.is_success() {
-        bail!(
-            "{what} answered HTTP {} ({})",
-            response.status,
-            response.content_type()
-        );
+    if response.is_success() {
+        return Ok(response);
     }
-    Ok(response)
+    let message = format!(
+        "{what} answered HTTP {} ({})",
+        response.status,
+        response.content_type()
+    );
+    if response.status >= 500 || response.status == 429 {
+        return Err(Outage(message).into());
+    }
+    bail!(message)
 }
 
-/// A round of checks for the status file: ok when every check worked, failed (naming the
-/// checks and the first error) otherwise.
-fn report_round(alive: &Alive, failed: &[(&str, String)]) {
-    let Some((_, first)) = failed.first() else {
+/// A check that failed in a round, for the status file.
+struct FailedCheck {
+    name: &'static str,
+    reason: String,
+    /// Its warning service is down ([`is_outage`]).
+    outage: bool,
+}
+
+impl FailedCheck {
+    fn new(name: &'static str, error: &anyhow::Error) -> Self {
+        FailedCheck {
+            name,
+            reason: format!("{error:#}"),
+            outage: is_outage(error),
+        }
+    }
+}
+
+/// A round of checks for the status file: ok when every check worked. A check that broke is a
+/// failed round (naming those checks and the first error). When all that failed are services
+/// that are down, the round is unavailable: another service's outage, which never makes the bot
+/// unhealthy (the DWD's file answered 503 for some minutes on 2026-12-11).
+fn report_round(alive: &Alive, failed: &[FailedCheck]) {
+    if failed.is_empty() {
         alive.ok();
         return;
+    }
+    let broken: Vec<&FailedCheck> = failed.iter().filter(|f| !f.outage).collect();
+    let names = |checks: &[&FailedCheck]| {
+        let names: Vec<&str> = checks.iter().map(|f| f.name).collect();
+        names.join(", ")
     };
-    let names: Vec<&str> = failed.iter().map(|(name, _)| *name).collect();
-    alive.failed(format!("{} check failed: {first}", names.join(", ")));
+    match broken.first() {
+        Some(first) => alive.failed(format!("{} check failed: {}", names(&broken), first.reason)),
+        None => {
+            let down: Vec<&FailedCheck> = failed.iter().collect();
+            alive.unavailable(format!("{} is down: {}", names(&down), down[0].reason));
+        }
+    }
 }

@@ -14,8 +14,8 @@ use super::post::{
     alert_html_escape, append_allclear_to_warning, concise_sentences, edit_alert_message_in_rooms,
     format_alert, post_alert_to_rooms, AlertRooms, DwdEditResult,
 };
-use super::{ensure_success, fetch_api, FETCH_TIMEOUT};
-use crate::fetch::{FetchError, Http};
+use super::{ensure_success, fetch_api, fetch_error, FETCH_TIMEOUT};
+use crate::fetch::Http;
 use crate::store::{Db, PostKey};
 
 /// The nationwide warnings file.
@@ -26,11 +26,10 @@ pub(super) const DWD_WARNINGS_URL: &str =
 /// (`304 Not Modified`) is the last one again, so that the check still sees warnings start and
 /// end on the clock.
 pub(super) async fn fetch_dwd_warnings(http: &Http) -> Result<serde_json::Value> {
-    let (response, _unchanged) = match http.get_api_feed(DWD_WARNINGS_URL, FETCH_TIMEOUT).await {
-        Ok(answer) => answer,
-        Err(FetchError::Timeout) => anyhow::bail!("DWD warnings fetch timed out"),
-        Err(e) => anyhow::bail!("DWD warnings request failed: {e}"),
-    };
+    let (response, _unchanged) = http
+        .get_api_feed(DWD_WARNINGS_URL, FETCH_TIMEOUT)
+        .await
+        .map_err(|e| fetch_error("DWD warnings", e))?;
     let response = ensure_success(response, "DWD warnings")?;
     parse_dwd_jsonp(&response.body).context("DWD warnings JSON parse failed")
 }

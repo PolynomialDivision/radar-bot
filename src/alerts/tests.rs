@@ -23,21 +23,62 @@ fn recorded(routes: &[(&str, u16, &str)]) -> (Http, std::sync::Arc<Recorded>) {
 #[tokio::test]
 async fn a_failing_dwd_file_is_an_error_of_the_dwd_check() {
     use mxbot_common::supervise::{report, snapshot};
-    let (http, _) = recorded(&[(DWD_WARNINGS_URL, 500, "<html>Internal Server Error</html>")]);
+    let (http, _) = recorded(&[(DWD_WARNINGS_URL, 404, "<html>Not Found</html>")]);
 
     let error = fetch_dwd_warnings(&http).await.unwrap_err();
     let alive = report("radar alerts, DWD under test");
-    report_round(&alive, &[("DWD", format!("{error:#}"))]);
+    report_round(&alive, &[FailedCheck::new("DWD", &error)]);
 
-    assert!(format!("{error:#}").contains("HTTP 500"), "{error:#}");
+    assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
+    assert!(!is_outage(&error));
     let task = snapshot()
         .into_iter()
         .find(|t| t.name == "radar alerts, DWD under test")
         .unwrap();
+    assert_eq!(task.unavailable_total, 0);
     assert!(task
         .last_err_reason
         .as_deref()
         .is_some_and(|r| r.starts_with("DWD check failed")));
+}
+
+#[tokio::test]
+async fn a_dwd_that_is_down_is_an_outage_and_no_failure_of_the_bot() {
+    use mxbot_common::supervise::{report, snapshot, Outcome};
+    for status in [500, 503, 429] {
+        let (http, _) = recorded(&[(DWD_WARNINGS_URL, status, "<html>down</html>")]);
+        let error = fetch_dwd_warnings(&http).await.unwrap_err();
+        assert!(is_outage(&error), "{status}: {error:#}");
+    }
+    // nothing answers at all
+    let (http, _) = recorded(&[]);
+    let error = fetch_dwd_warnings(&http).await.unwrap_err();
+    assert!(is_outage(&error), "{error:#}");
+
+    let name = "radar alerts, DWD down under test";
+    let alive = report(name);
+    let task = || snapshot().into_iter().find(|t| t.name == name).unwrap();
+    report_round(&alive, &[FailedCheck::new("DWD", &error)]);
+    assert_eq!(task().last_outcome, Some(Outcome::Unavailable));
+    assert!(task()
+        .last_err_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with("DWD is down")));
+
+    // one broken check beside it: a failed round, naming the broken one alone
+    let broken = anyhow::anyhow!("NINA JSON parse failed");
+    report_round(
+        &alive,
+        &[
+            FailedCheck::new("DWD", &error),
+            FailedCheck::new("NINA", &broken),
+        ],
+    );
+    assert_eq!(task().last_outcome, Some(Outcome::Failed));
+    assert_eq!(
+        task().last_err_reason.as_deref(),
+        Some("NINA check failed: NINA JSON parse failed")
+    );
 }
 
 #[tokio::test]
@@ -113,8 +154,8 @@ fn alert_rounds_are_reported_for_the_status_file() {
     report_round(
         &alive,
         &[
-            ("NINA", "NINA fetch timed out".to_owned()),
-            ("USGS", "USGS request failed".to_owned()),
+            FailedCheck::new("NINA", &anyhow::anyhow!("NINA answer unreadable")),
+            FailedCheck::new("USGS", &anyhow::anyhow!("USGS answer unreadable")),
         ],
     );
     let task = snapshot()
@@ -124,7 +165,7 @@ fn alert_rounds_are_reported_for_the_status_file() {
     assert_eq!((task.ok_total, task.failed_total), (1, 1));
     assert_eq!(
         task.last_err_reason.as_deref(),
-        Some("NINA, USGS check failed: NINA fetch timed out")
+        Some("NINA, USGS check failed: NINA answer unreadable")
     );
 }
 
