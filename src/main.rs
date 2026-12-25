@@ -439,7 +439,8 @@ async fn main() -> Result<()> {
     if args.check_config {
         if let Err(e) = check_config(&args.config) {
             eprintln!("{}: {e:#}", args.config.display());
-            std::process::exit(1);
+            // EX_CONFIG, so that a deployment tells a refused config from any other failure
+            std::process::exit(78);
         }
         return Ok(());
     }
