@@ -61,12 +61,7 @@ pub(crate) struct FeedItem {
 
 // ── HTML utilities ────────────────────────────────────────────────────────────
 
-pub(crate) fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+pub(crate) use mxbot_common::format::html_escape;
 
 /// Strip HTML tags and decode entities from RSS descriptions.
 pub(crate) fn strip_html(html: &str) -> String {
