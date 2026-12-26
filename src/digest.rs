@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use mxbot_common::clock::Zone;
 use mxbot_common::config::TimeOfDay;
+use mxbot_common::frontends::Url;
 use mxbot_common::schedule::{Delivery, Job, Ledger, Outcome, Rule, Slot};
 use mxbot_common::supervise::Alive;
 use mxbot_common::{schedule, Bot};
@@ -16,6 +17,7 @@ use crate::extract::article::significant_words;
 use crate::feed::html_escape;
 use crate::filter::normalize;
 use crate::geo::{format_distance, score_color};
+use crate::links::Links;
 use crate::store::Db;
 use crate::votes::{self, Votes};
 use crate::{post_slot, store, CATCH_UP, RETRY_AFTER, SEND_FOR};
@@ -29,6 +31,8 @@ pub(crate) struct DigestItem {
     pub(crate) source_count: usize,
     pub(crate) title: String,
     pub(crate) link: Option<String>,
+    /// Where the operator's privacy frontend has what `link` points at: shown instead of it.
+    pub(crate) frontend: Option<Url>,
     pub(crate) link_note: Option<String>,
     pub(crate) score: i32,
     pub(crate) max_score: i32,
@@ -44,6 +48,7 @@ impl DigestItem {
             source_count: 1,
             title: item.title,
             link: item.link,
+            frontend: None,
             link_note: item.link_note,
             score: item.score,
             max_score: item.max_score,
@@ -109,8 +114,10 @@ pub(crate) fn format_digest(items: &[DigestItem], header: &str) -> (String, Stri
             .unwrap_or_default();
         // Only web links: anything else a feed carries (`javascript:`, `data:`) is dropped.
         let link = item
-            .link
-            .as_deref()
+            .frontend
+            .as_ref()
+            .map(Url::as_str)
+            .or(item.link.as_deref())
             .filter(|link| link.starts_with("https://") || link.starts_with("http://"));
         if let Some(link) = link {
             plain.push(format!("🔗 {link}{note_p}"));
@@ -561,6 +568,7 @@ pub(crate) async fn digest_loop(
     job: Job,
     db: Db,
     votes: Votes,
+    links: Links,
     min_score: i32,
     candidate_min_sources: usize,
     candidate_retention_hours: u64,
@@ -575,11 +583,13 @@ pub(crate) async fn digest_loop(
         let client = client.clone();
         let db = db.clone();
         let votes = votes.clone();
+        let links = links.clone();
         async move {
             post_digest(
                 &client,
                 &db,
                 &votes,
+                &links,
                 zone,
                 &slot,
                 min_score,
@@ -636,10 +646,11 @@ pub(crate) fn digest_header(zone: Zone) -> String {
 
 /// Everything queued since the last digest, as messages under `header`: corroborated
 /// candidates promoted, the items moved to `processing`, repeats of a recently posted story
-/// dropped, the rest clustered and cut into chunks. Empty when there is nothing to post.
-/// The caller marks each chunk's items posted or requeues them.
+/// dropped, the rest clustered, their links put on the frontends of `links`, and cut into
+/// chunks. Empty when there is nothing to post. The caller marks each chunk's items posted or requeues them.
 pub(crate) async fn prepare_digest(
     db: &Db,
+    links: &Links,
     min_score: i32,
     candidate_min_sources: usize,
     candidate_retention_hours: u64,
@@ -684,7 +695,10 @@ pub(crate) async fn prepare_digest(
         return Ok(Vec::new());
     }
 
-    let clustered_items = cluster_digest_items(items);
+    let mut clustered_items = cluster_digest_items(items);
+    for item in &mut clustered_items {
+        item.frontend = item.link.as_deref().and_then(|l| links.on_frontend(l));
+    }
     info!(
         "Posting digest with {} clustered item(s)",
         clustered_items.len()
@@ -735,6 +749,7 @@ pub(crate) async fn post_digest(
     client: &Bot,
     db: &Db,
     votes: &Votes,
+    links: &Links,
     zone: Zone,
     slot: &Slot,
     min_score: i32,
@@ -743,6 +758,7 @@ pub(crate) async fn post_digest(
 ) -> Outcome {
     let chunks = match prepare_digest(
         db,
+        links,
         min_score,
         candidate_min_sources,
         candidate_retention_hours,
@@ -914,6 +930,7 @@ mod tests {
             source_count: 1,
             title: "Einsatz".to_owned(),
             link: None,
+            frontend: None,
             link_note: None,
             score: 2,
             max_score: 5,
@@ -1050,6 +1067,7 @@ mod tests {
             source_count: sources,
             title: title.to_owned(),
             link: link.map(str::to_owned),
+            frontend: None,
             link_note: note.map(str::to_owned),
             score,
             max_score: 5,
@@ -1127,6 +1145,60 @@ mod tests {
         crate::testing::assert_golden("digest.html", &html);
     }
 
+    #[tokio::test]
+    async fn a_digest_shows_links_on_the_operators_frontends() {
+        const POST: &str = "https://bsky.app/profile/someone.example/post/3labcdefgh2k";
+        const NEWS: &str = "https://example.com/news/1";
+        let config: crate::links::LinksConfig = toml::from_str(
+            "[services.bluesky]\nfrontend = \"skylib\"\nurl = \"https://sky.example.org\"",
+        )
+        .unwrap();
+        for (links, shown) in [
+            (
+                config.checked().unwrap(),
+                "https://sky.example.org/profile/someone.example/post/3labcdefgh2k",
+            ),
+            (Links::default(), POST),
+        ] {
+            let (db, _dir) = crate::testing::test_db();
+            for (guid, title, link) in [
+                ("a", "Brand in der Yourstreet", POST),
+                ("b", "Spielstraße geplant", NEWS),
+            ] {
+                db.insert_queued(&FeedItem {
+                    guid: guid.to_owned(),
+                    source_name: "Local".to_owned(),
+                    title: title.to_owned(),
+                    link: Some(link.to_owned()),
+                    score: 3,
+                    max_score: 5,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
+
+            let chunks = prepare_digest(&db, &links, 1, 2, 24, "Test").await.unwrap();
+
+            let [chunk] = &chunks[..] else {
+                panic!("one message: {chunks:?}");
+            };
+            for link in [shown, NEWS] {
+                assert!(
+                    chunk.plain.contains(&format!("🔗 {link}\n")) || chunk.plain.ends_with(link)
+                );
+                assert!(chunk
+                    .html
+                    .contains(&format!("🔗 <a href=\"{link}\">Open</a>")));
+            }
+            assert_eq!(chunk.plain.matches("🔗").count(), 2);
+            // what is kept, and compared with later items, is the source's link
+            db.mark_posted(&chunk.guids).await.unwrap();
+            let posted = db.list_recent_posted(3_600).await.unwrap();
+            assert!(posted.iter().any(|item| item.link.as_deref() == Some(POST)));
+        }
+    }
+
     #[test]
     fn digest_includes_location_with_distance() {
         let item = DigestItem {
@@ -1135,6 +1207,7 @@ mod tests {
             source_count: 1,
             title: "Street closed".to_owned(),
             link: None,
+            frontend: None,
             link_note: None,
             score: 4,
             max_score: 5,

@@ -5,7 +5,7 @@
 use mxbot_common::config::{MatrixConfig, SecurityConfig, TimeOfDay};
 use serde::Deserialize;
 
-use crate::{sources, weather};
+use crate::{links::LinksConfig, sources, weather};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +29,10 @@ pub(crate) struct Config {
     pub(crate) http: HttpConfig,
     #[serde(default)]
     pub(crate) digest: DigestConfig,
+    /// The operator's privacy frontends for links in a digest; none: links as the sources give
+    /// them.
+    #[serde(default)]
+    pub(crate) links: LinksConfig,
 }
 
 /// `[digest]`: what the digest offers besides its entries.
@@ -527,6 +531,7 @@ impl Config {
             self.emergency.poll_interval_secs > 0,
             "[emergency] poll_interval_secs must be at least 1"
         );
+        self.links.checked()?;
         Ok(())
     }
 }
@@ -657,6 +662,11 @@ mod tests {
         assert!(invalid(&|c| c.filter.area[0].terms.push(" ".to_owned())).contains("empty term"));
         assert!(invalid(&|c| c.bluesky.password = None).contains("[bluesky]"));
         assert!(invalid(&|c| c.sources[0].url = None).contains("needs a url"));
+        assert!(invalid(&|c| {
+            let toml = "[services.bluesky]\nfrontend = \"redlib\"\nurl = \"https://a.example\"";
+            c.links = toml::from_str(toml).unwrap();
+        })
+        .contains("[links.services.bluesky]"));
     }
 
     #[test]

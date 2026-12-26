@@ -176,6 +176,7 @@ impl Bench {
             &self.bot,
             &self.db,
             &self.votes,
+            &crate::links::Links::default(),
             mxbot_common::clock::Zone::DEFAULT,
             slot,
             3,

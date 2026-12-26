@@ -284,6 +284,19 @@ enabled = true
 # max_distance_km = 200    # USGS/GDACS radius; default 500, e.g. 20000 = worldwide
 poll_interval_secs = 120
 
+# ── Links to social platforms ─────────────────────────────────────────────────
+# A digest entry whose link is to one of these platforms (a Bluesky post, say) is
+# shown with the address on your own privacy frontend instead. Only the digest
+# changes: items and duplicates keep the source's link. Without a service a
+# platform's links stay as they are. Platforms and frontends: bluesky (skylib),
+# threads (shoelace), pinterest (pinless), soundcloud (soundcloak), instagram
+# (kittygram), twitter (nitter, teapawt, teapot), youtube (invidious, piped),
+# reddit (redlib), tiktok (proxitok, tokai), imgur (rimgo), twitch (safetwitch,
+# lurk). `url` is the instance's origin: https://host, no path.
+# [links.services.bluesky]
+# frontend = "skylib"
+# url = "https://skylib.example.org"
+
 # ── Outbound HTTP ─────────────────────────────────────────────────────────────
 # APIs (geocoder, warnings, forecast) get the bot's own name, as their usage
 # policies ask; feeds and article pages a browser-like agent, which some

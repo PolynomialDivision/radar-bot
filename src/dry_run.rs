@@ -85,6 +85,7 @@ async fn round(
     poll_once(&ctx, db, &config.sources, bluesky.as_ref(), true).await;
     prepare_digest(
         db,
+        &config.links.checked()?,
         config.filter.digest_threshold,
         config.filter.candidate_min_sources,
         config.filter.candidate_retention_hours,

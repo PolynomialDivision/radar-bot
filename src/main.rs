@@ -15,6 +15,7 @@ mod geo;
 mod hostile_input;
 #[cfg(test)]
 mod inbound_tests;
+mod links;
 mod model;
 mod pipeline;
 mod policy;
@@ -454,6 +455,7 @@ async fn main() -> Result<()> {
     mxbot_common::logging::init("radar_bot");
     let config: Config = mxbot_common::config::load_toml(&args.config)?;
     config.validate()?;
+    let links = config.links.checked()?;
     let source_configs: Arc<Vec<SourceConfig>> = Arc::new(config.sources.clone());
     // `TZ` (as compose sets it), else Europe/Berlin: the digest and forecast times.
     let zone = Zone::resolve(None)?;
@@ -526,6 +528,7 @@ async fn main() -> Result<()> {
                 job,
                 db.clone(),
                 votes.clone(),
+                links,
                 config.filter.digest_threshold,
                 config.filter.candidate_min_sources,
                 config.filter.candidate_retention_hours,
