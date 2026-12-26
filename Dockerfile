@@ -69,5 +69,4 @@ COPY --from=builder /radar-bot /usr/local/bin/radar-bot
 VOLUME /app/store
 VOLUME /app/config
 WORKDIR /app
-ENV RUST_LOG=info
 CMD ["radar-bot", "/app/config/config.toml"]
