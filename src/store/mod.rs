@@ -17,6 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use mxbot_common::schedule::{Ledger, Slot};
+use mxbot_common::share::{Shares, Sharing};
 use mxbot_common::sqlite::{self, rusqlite::params, Migrations};
 
 pub use alerts::{DwdActiveWarning, PostKey};
@@ -35,6 +36,7 @@ pub(crate) const MIGRATIONS: &Migrations = &[
     (3, SOURCE_STATE_V3),
     (4, ROUND_2_V4),
     (5, OBSERVATIONS_V5),
+    (6, mxbot_common::share::SCHEMA),
 ];
 
 /// How long rows that only record "seen" or "done" are kept: past every feed's memory
@@ -48,6 +50,25 @@ impl Db {
         let conn = sqlite::open_connection(path, MIGRATIONS, sqlite::Options::default())
             .context("Failed to open items DB")?;
         Ok(Db(sqlite::Db::from_connection(conn)))
+    }
+
+    /// The share links of the digests, registered in this database.
+    pub fn shares(&self, sharing: Option<Sharing>) -> Shares {
+        Shares::new(sharing, &self.0)
+    }
+
+    /// Where messages with share links are (room, event).
+    #[cfg(test)]
+    pub fn share_events(&self) -> Vec<(String, String)> {
+        self.0
+            .with(|conn| {
+                let rows = conn
+                    .prepare("SELECT room, event FROM mxbot_share_events ORDER BY room")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<sqlite::rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap()
     }
 
     /// The `alerts` row that recorded a handled slot before the ledger had its own table:

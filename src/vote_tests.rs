@@ -126,6 +126,7 @@ async fn bench(votes: bool) -> Bench {
         Arc::new(Vec::new()),
         store.clone(),
         votes.clone(),
+        db.shares(None),
     )
     .start()
     .await
@@ -177,6 +178,7 @@ impl Bench {
             &self.db,
             &self.votes,
             &crate::links::Links::default(),
+            &self.db.shares(None),
             mxbot_common::clock::Zone::DEFAULT,
             slot,
             3,

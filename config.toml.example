@@ -296,6 +296,17 @@ poll_interval_secs = 120
 # [links.services.bluesky]
 # frontend = "skylib"
 # url = "https://skylib.example.org"
+#
+# For frontends behind a login: share links, which open the frontend for a short
+# session without the login, made by the operator's share gate. A digest goes to
+# every room as one text, so only when each room it goes to is named here and
+# closed (no public join rule, encrypted, no world-readable history); else, and
+# when the gate makes none, the plain address. They end when a copy of the
+# message is deleted. Whoever gets such a link can open the site with it.
+# [links.share]
+# url = "http://share-gate:8080"
+# token = "THE_BOTS_TOKEN_AT_THE_GATE"
+# rooms = ["!room:example.org"]
 
 # ── Outbound HTTP ─────────────────────────────────────────────────────────────
 # APIs (geocoder, warnings, forecast) get the bot's own name, as their usage

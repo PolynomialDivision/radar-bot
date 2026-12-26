@@ -1,11 +1,18 @@
 //! A digest entry's link to a social platform, shown on the operator's privacy frontend
 //! (`[links]`, the keys of link-bot's). Only what a digest shows changes: the stored item and
 //! the search for duplicates keep the link the source gave.
+//!
+//! With `[links.share]` such an address is a share link where the operator's gate makes one
+//! ([`mxbot_common::share`]): one text goes to every room of the digest, so only when each of
+//! them may have it.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use mxbot_common::frontends::{self, Frontend, Instance, Platform, Url};
+use mxbot_common::{
+    frontends::{self, Frontend, Instance, Platform, Url},
+    share::{ShareConfig, Sharing},
+};
 use serde::Deserialize;
 
 /// `[links]` as written.
@@ -14,6 +21,8 @@ use serde::Deserialize;
 pub(crate) struct LinksConfig {
     #[serde(default)]
     services: BTreeMap<Platform, ServiceConfig>,
+    /// The operator's share gate, for frontends behind a login; none: plain addresses only.
+    share: Option<ShareConfig>,
 }
 
 /// `[links.services.<platform>]` as written.
@@ -26,10 +35,11 @@ struct ServiceConfig {
     url: String,
 }
 
-/// The operator's frontends, by platform.
+/// `[links]`, checked: the operator's frontends by platform, and the share gate.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Links {
     services: BTreeMap<Platform, Instance>,
+    pub(crate) share: Option<Sharing>,
 }
 
 impl LinksConfig {
@@ -44,7 +54,8 @@ impl LinksConfig {
                 Ok((*platform, instance))
             })
             .collect::<Result<_>>()?;
-        Ok(Links { services })
+        let share = self.share.as_ref().map(ShareConfig::checked).transpose()?;
+        Ok(Links { services, share })
     }
 }
 
@@ -127,6 +138,10 @@ mod tests {
             // when a link is answered is link-bot's matter
             (format!("{SERVICES}\nmode = \"automatic\""), "unknown field"),
             (format!("max_links = 5\n{SERVICES}"), "unknown field"),
+            (
+                format!("{SERVICES}\n[share]\nurl = \"http://gate\"\ntoken = \" \"\nrooms = []"),
+                "[links.share] token",
+            ),
         ] {
             let error = format!("{:#}", links(&toml).unwrap_err());
             assert!(error.contains(says), "{toml}\n→ {error}");

@@ -21,6 +21,8 @@ mod pipeline;
 mod policy;
 mod polling;
 mod profile;
+#[cfg(test)]
+mod share_tests;
 mod sources;
 mod store;
 #[cfg(test)]
@@ -55,10 +57,12 @@ use anyhow::Result;
 use mxbot_common::command::{Commands, Spec};
 use mxbot_common::{
     clock::Zone,
-    dispatch::{Call, Command, Event, InboundBuilder},
+    dispatch::{self, Call, Command, Event, InboundBuilder, Redaction},
     format::Message,
+    matrix_sdk::Room,
     schedule::{self, Delivered},
     send::{self, SendKey},
+    share::Shares,
     supervise::{self, supervise, supervise_ticking, Alive},
     Bot,
 };
@@ -89,19 +93,19 @@ pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// How late a digest or forecast missed by a restart still goes out.
 pub(crate) const CATCH_UP: Duration = Duration::from_secs(3 * 60 * 60);
 
-/// A scheduled post into the broadcast rooms: transaction IDs from `key`
+/// A scheduled post into `rooms`: transaction IDs from `key`
 /// (it names the slot, so a post tried again gets no second copy where it
 /// arrived), transient failures retried until `deadline`. Failures are
 /// logged as [`post_to_rooms`] logs them.
 pub(crate) async fn post_slot(
-    bot: &Bot,
+    rooms: impl IntoIterator<Item = Room>,
     plain: &str,
     html: &str,
     key: &str,
     deadline: std::time::Instant,
 ) -> Delivered {
     let message = Message::html(plain, html);
-    let delivered = schedule::post_message(bot.broadcast_rooms(), &message, key, deadline).await;
+    let delivered = schedule::post_message(rooms, &message, key, deadline).await;
     for (room, e) in &delivered.failed {
         error!("Failed to post to {room}: {e}");
     }
@@ -472,6 +476,8 @@ async fn main() -> Result<()> {
 
     let db = Db::open(&store_dir.join("items.db"))?;
     let votes = votes::Votes::open(&store_dir, config.digest.votes).await?;
+    let shares = db.shares(links.share.clone());
+    shares.keep_sweeping();
     supervise_ticking(
         "radar retention",
         Duration::from_secs(2 * 86_400),
@@ -484,6 +490,7 @@ async fn main() -> Result<()> {
         source_configs.clone(),
         store_dir.clone(),
         votes.clone(),
+        shares.clone(),
     )
     .start()
     .await?;
@@ -529,6 +536,7 @@ async fn main() -> Result<()> {
                 db.clone(),
                 votes.clone(),
                 links,
+                shares,
                 config.filter.digest_threshold,
                 config.filter.candidate_min_sources,
                 config.filter.candidate_retention_hours,
@@ -788,13 +796,15 @@ impl Measured {
 }
 
 /// What the bot receives (the admin console runs in the pipeline): `!source-stats` and
-/// `!radar` from admins, in any room the bot is in.
+/// `!radar` from admins, in any room the bot is in, and deletions: the share links of a digest
+/// message end when one of its copies is deleted.
 fn inbound(
     bot: &Bot,
     db: Db,
     source_configs: Arc<Vec<SourceConfig>>,
     store_dir: std::path::PathBuf,
     votes: votes::Votes,
+    shares: Shares,
 ) -> InboundBuilder {
     let commands = if votes.is_on() {
         COMMANDS_WITH_VOTES
@@ -804,6 +814,21 @@ fn inbound(
     let own = bot.clone();
     bot.inbound()
         .commands(commands)
+        .on_redaction(move |event: Event, redaction: Redaction| {
+            let shares = shares.clone();
+            async move {
+                let Some(deleted) = redaction.target else {
+                    return dispatch::Outcome::Done;
+                };
+                match shares.deleted(event.room.room_id(), &deleted).await {
+                    Ok(()) => dispatch::Outcome::Done,
+                    Err(e) => {
+                        warn!("Share links of a deleted message not ended (tried again): {e:#}");
+                        dispatch::Outcome::RetryIn(Duration::from_secs(60))
+                    }
+                }
+            }
+        })
         .on_command(move |event: Event, command: Command| {
             let (db, source_configs, store_dir, bot, votes) = (
                 db.clone(),

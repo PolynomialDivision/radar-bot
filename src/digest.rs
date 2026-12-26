@@ -7,9 +7,10 @@ use anyhow::Result;
 use mxbot_common::clock::Zone;
 use mxbot_common::config::TimeOfDay;
 use mxbot_common::frontends::Url;
-use mxbot_common::schedule::{Delivery, Job, Ledger, Outcome, Rule, Slot};
+use mxbot_common::schedule::{Delivered, Delivery, Job, Ledger, Outcome, Rule, Slot};
+use mxbot_common::share::Shares;
 use mxbot_common::supervise::Alive;
-use mxbot_common::{schedule, Bot};
+use mxbot_common::{matrix_sdk::Room, schedule, Bot};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
@@ -569,6 +570,7 @@ pub(crate) async fn digest_loop(
     db: Db,
     votes: Votes,
     links: Links,
+    shares: Shares,
     min_score: i32,
     candidate_min_sources: usize,
     candidate_retention_hours: u64,
@@ -584,12 +586,14 @@ pub(crate) async fn digest_loop(
         let db = db.clone();
         let votes = votes.clone();
         let links = links.clone();
+        let shares = shares.clone();
         async move {
             post_digest(
                 &client,
                 &db,
                 &votes,
                 &links,
+                &shares,
                 zone,
                 &slot,
                 min_score,
@@ -627,16 +631,39 @@ pub(crate) async fn seed_digest_ledger(
     Ok(true)
 }
 
-/// One message of a digest: its text and the items in it.
+/// One message of a digest: the items in it, under its header.
 #[derive(Debug, Clone)]
 pub(crate) struct DigestChunk {
-    pub(crate) plain: String,
-    pub(crate) html: String,
+    header: String,
+    items: Vec<DigestItem>,
     pub(crate) guids: Vec<String>,
     /// Its part of the digest (`1/2`), when the digest is more than one message.
     pub(crate) part: Option<String>,
     /// Its entries as shown, with the bot's rating.
     pub(crate) entries: Vec<votes::Entry>,
+}
+
+impl DigestChunk {
+    /// Its plain and HTML text.
+    pub(crate) fn text(&self) -> (String, String) {
+        format_digest(&self.items, &self.header)
+    }
+
+    /// The addresses on the operator's frontends become share links, if every one of `rooms`
+    /// may have them and the gate makes them; the rest stays. `key` is the message's.
+    async fn share(&mut self, shares: &Shares, rooms: &[Room], key: &str) {
+        let shown: Vec<&mut Url> = self
+            .items
+            .iter_mut()
+            .filter_map(|item| item.frontend.as_mut())
+            .collect();
+        let plain: Vec<Url> = shown.iter().map(|url| (**url).clone()).collect();
+        // one text per key: another try of the same message, no other version of it
+        let addresses = shares.addresses(rooms, key, "", &plain).await;
+        for (shown, address) in shown.into_iter().zip(addresses) {
+            *shown = address;
+        }
+    }
 }
 
 /// The header of the digest posted now, with today's date in `zone`.
@@ -714,7 +741,6 @@ pub(crate) async fn prepare_digest(
                 Some(part) => format!("{header} ({part})"),
                 None => header.to_owned(),
             };
-            let (plain, html) = format_digest(&chunk, &chunk_header);
             let guids = chunk
                 .iter()
                 .flat_map(|it| it.guids.iter().cloned())
@@ -729,8 +755,8 @@ pub(crate) async fn prepare_digest(
                 })
                 .collect();
             DigestChunk {
-                plain,
-                html,
+                header: chunk_header,
+                items: chunk,
                 guids,
                 part,
                 entries,
@@ -743,13 +769,16 @@ pub(crate) async fn prepare_digest(
 /// did not get through are requeued and the digest is tried again after
 /// [`RETRY_AFTER`]; each chunk's transaction IDs name the slot and its
 /// items, so rooms that already have it get no second copy. With `votes`
-/// on, each message that went out gets its 👍 and 👎 and is remembered.
+/// on, each message that went out gets its 👍 and 👎 and is remembered. Where its copies are is
+/// kept for its share links too, right after each send: one deleted while another room still
+/// waits for its copy ends them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_digest(
     client: &Bot,
     db: &Db,
     votes: &Votes,
     links: &Links,
+    shares: &Shares,
     zone: Zone,
     slot: &Slot,
     min_score: i32,
@@ -780,9 +809,22 @@ pub(crate) async fn post_digest(
     let total = chunks.len();
     let deadline = std::time::Instant::now() + SEND_FOR;
     let mut outcome = Outcome::Done;
-    for chunk in chunks {
+    let rooms = client.broadcast_rooms();
+    for mut chunk in chunks {
         let key = digest_post_key(slot, &chunk.guids);
-        let delivered = post_slot(client, &chunk.plain, &chunk.html, &key, deadline).await;
+        chunk.share(shares, &rooms, &key).await;
+        let (plain, html) = chunk.text();
+        let mut delivered = Delivered::default();
+        for room in rooms.iter().cloned() {
+            let copy = post_slot([room], &plain, &html, &key, deadline).await;
+            for (room, event) in &copy.sent {
+                if let Err(e) = shares.shown_at(&key, room, event).await {
+                    warn!("Digest: its share links will not end with it: {e:#}");
+                }
+            }
+            delivered.sent.extend(copy.sent);
+            delivered.failed.extend(copy.failed);
+        }
         let message = votes::DigestMessage {
             key: key.clone(),
             slot: slot.local.format("%Y-%m-%d %H:%M").to_string(),
@@ -1183,15 +1225,12 @@ mod tests {
             let [chunk] = &chunks[..] else {
                 panic!("one message: {chunks:?}");
             };
+            let (plain, html) = chunk.text();
             for link in [shown, NEWS] {
-                assert!(
-                    chunk.plain.contains(&format!("🔗 {link}\n")) || chunk.plain.ends_with(link)
-                );
-                assert!(chunk
-                    .html
-                    .contains(&format!("🔗 <a href=\"{link}\">Open</a>")));
+                assert!(plain.contains(&format!("🔗 {link}\n")) || plain.ends_with(link));
+                assert!(html.contains(&format!("🔗 <a href=\"{link}\">Open</a>")));
             }
-            assert_eq!(chunk.plain.matches("🔗").count(), 2);
+            assert_eq!(plain.matches("🔗").count(), 2);
             // what is kept, and compared with later items, is the source's link
             db.mark_posted(&chunk.guids).await.unwrap();
             let posted = db.list_recent_posted(3_600).await.unwrap();

@@ -94,7 +94,7 @@ async fn post_forecast(
     };
     let key = format!("radar-bot:weather:{}", slot.key());
     let deadline = std::time::Instant::now() + crate::SEND_FOR;
-    crate::post_slot(client, &plain, &html, &key, deadline)
+    crate::post_slot(client.broadcast_rooms(), &plain, &html, &key, deadline)
         .await
         .outcome(crate::RETRY_AFTER)
 }

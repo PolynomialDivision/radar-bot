@@ -56,7 +56,8 @@ async fn radar_bot() -> Radar {
     let db = Db::open(&store.join("items.db")).unwrap();
     // the digest votes switched off: `!radar` as before (vote_tests has them on)
     let votes = crate::votes::Votes::open(&store, false).await.unwrap();
-    let inbound = inbound(&bot, db, Arc::new(Vec::new()), store.clone(), votes)
+    let shares = db.shares(None);
+    let inbound = inbound(&bot, db, Arc::new(Vec::new()), store.clone(), votes, shares)
         .start()
         .await
         .unwrap();

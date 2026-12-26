@@ -54,7 +54,7 @@ pub(crate) async fn run(config: Config, fixtures: Option<&Path>, db: Option<&Pat
         if i > 0 {
             println!();
         }
-        println!("{}", chunk.plain);
+        println!("{}", chunk.text().0);
     }
     // The shadow decisions of this round next to the digest (S2).
     let rows = db.compare_since(0).await?;
@@ -127,7 +127,7 @@ mod tests {
         .await
         .unwrap();
 
-        let digest: String = chunks.iter().map(|c| c.plain.as_str()).collect();
+        let digest: String = chunks.iter().map(|c| c.text().0).collect();
         // The police report and the broadcaster's article are one story (which headline leads
         // depends on which fetch finished first); the Bluesky post and the Google News items are
         // older than the example's max_age_hours (fixed fixture dates).
